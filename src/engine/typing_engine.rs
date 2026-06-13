@@ -113,6 +113,11 @@ impl TypingEngine {
         self.target.get(self.cursor).copied()
     }
 
+    /// Get the full target text.
+    pub fn target_text(&self) -> String {
+        self.target.iter().collect()
+    }
+
     /// Get the typed text so far (correct characters only).
     pub fn typed_text(&self) -> String {
         self.events

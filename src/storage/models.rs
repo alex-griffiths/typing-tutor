@@ -1,12 +1,35 @@
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
+/// Whether the user is focusing on accuracy or speed
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GoalFocus {
+    Accuracy,
+    Speed,
+}
+
+impl Default for GoalFocus {
+    fn default() -> Self {
+        GoalFocus::Accuracy
+    }
+}
+
+/// Per-user settings
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UserSettings {
+    pub user_id: String,
+    pub lesson_focus: GoalFocus,
+    pub drill_focus: GoalFocus,
+    pub free_typing_focus: GoalFocus,
+}
+
 /// A completed typing session
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TypingSession {
     pub id: String,
     pub user_id: String,
     pub mode: SessionMode,
+    pub level: Option<u32>,
     pub started_at: DateTime<Utc>,
     pub ended_at: DateTime<Utc>,
     pub target_text: String,
@@ -73,6 +96,8 @@ pub struct LessonProgress {
     pub sessions_at_level: u32,
     /// Accuracy threshold met for advancement
     pub accuracy_threshold_met: bool,
+    /// Sum of accuracy values across sessions at this level (for computing average)
+    pub accuracy_sum: f64,
     pub last_updated: DateTime<Utc>,
 }
 

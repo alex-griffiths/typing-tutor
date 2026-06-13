@@ -6,9 +6,13 @@ use crate::engine::lesson_plan;
 use crate::engine::metrics;
 use crate::engine::typing_engine::{KeystrokeResult, TypingEngine};
 use crate::layout::*;
-use crate::storage::models::SessionMode;
+use crate::storage::models::*;
+use crate::storage::sqlite::{SqliteStore, LOCAL_USER_ID};
+use crate::storage::Storage;
 use crate::ui::keyboard_view::KeyboardView;
+use crate::ui::level_summary::LevelSummary;
 use crate::ui::metrics_panel::MetricsPanel;
+use crate::ui::settings_view::SettingsView;
 use crate::ui::theme::Theme;
 use crate::ui::typing_area::TypingArea;
 
@@ -18,11 +22,15 @@ pub enum AppMode {
     Lesson,
     Drill,
     FreeTyping,
+    Settings,
 }
 
 /// Root application state
 pub struct AppShell {
+    focus_handle: FocusHandle,
     mode: AppMode,
+    /// The practice mode before entering settings (to return to)
+    previous_mode: AppMode,
     physical_layout_kind: PhysicalLayoutKind,
     os_is_qwerty: bool,
 
@@ -33,15 +41,41 @@ pub struct AppShell {
     keyboard_view: Entity<KeyboardView>,
     typing_area: Entity<TypingArea>,
     metrics_panel: Entity<MetricsPanel>,
+    settings_view: Entity<SettingsView>,
 
     /// Consecutive correct keystrokes
     streak: usize,
     /// Current lesson level
     current_level: u32,
+    /// Number of completed sessions at the current level
+    sessions_at_level: u32,
+    /// Running accuracy sum across sessions at this level
+    level_accuracy_sum: f64,
+
+    /// Level summary overlay (shown on level advancement)
+    level_summary: Option<Entity<LevelSummary>>,
+
+    /// User settings (goal focus per mode)
+    user_settings: UserSettings,
+
+    /// Persistent storage
+    store: SqliteStore,
+    /// Tokio runtime for async storage calls
+    rt: tokio::runtime::Runtime,
+    /// Timestamp when the current session started
+    session_started_at: chrono::DateTime<chrono::Utc>,
 }
 
 impl AppShell {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        store: SqliteStore,
+        rt: tokio::runtime::Runtime,
+    ) -> Self {
+        let focus_handle = cx.focus_handle();
+        focus_handle.focus(window, cx);
+
         let physical_layout_kind = PhysicalLayoutKind::StandardAnsi;
         let os_is_qwerty = true;
 
@@ -53,15 +87,28 @@ impl AppShell {
         let physical_layout = standard_ansi_layout();
         let logical_layout = colemak_dh_layout();
 
-        // Start at lesson level 0
-        let current_level = 0;
-        let initial_text = Self::generate_lesson_text(current_level);
+        // Load persisted data
+        let progress = rt.block_on(store.get_lesson_progress(LOCAL_USER_ID))
+            .ok()
+            .flatten();
+        let user_settings = rt.block_on(store.get_user_settings(LOCAL_USER_ID))
+            .unwrap_or(UserSettings {
+                user_id: LOCAL_USER_ID.into(),
+                lesson_focus: GoalFocus::Accuracy,
+                drill_focus: GoalFocus::Accuracy,
+                free_typing_focus: GoalFocus::Speed,
+            });
 
+        let (current_level, sessions_at_level, level_accuracy_sum) = match progress {
+            Some(p) => (p.current_level, p.sessions_at_level, p.accuracy_sum),
+            None => (0, 0, 0.0),
+        };
+
+        let initial_text = Self::generate_lesson_text(current_level);
         let typing_engine = TypingEngine::new(&initial_text, SessionMode::Lesson);
 
         let keyboard_view = cx.new(|_cx| {
             let mut kv = KeyboardView::new(physical_layout, logical_layout);
-            // Highlight the first expected key
             if let Some(ch) = initial_text.chars().next() {
                 kv.highlight_for_char(ch);
             }
@@ -70,14 +117,27 @@ impl AppShell {
 
         let typing_area = cx.new(|_cx| TypingArea::new(&initial_text));
 
+        let goal_focus = user_settings.lesson_focus;
         let metrics_panel = cx.new(|_cx| {
             let mut mp = MetricsPanel::new();
             mp.set_level(current_level, &lesson_plan::level_description(current_level));
+            mp.set_sessions_at_level(sessions_at_level);
+            mp.set_goal_focus(goal_focus);
             mp
         });
 
+        let settings_view = cx.new(|_cx| {
+            SettingsView::new(
+                user_settings.lesson_focus,
+                user_settings.drill_focus,
+                user_settings.free_typing_focus,
+            )
+        });
+
         Self {
+            focus_handle,
             mode: AppMode::Lesson,
+            previous_mode: AppMode::Lesson,
             physical_layout_kind,
             os_is_qwerty,
             key_mapper,
@@ -86,8 +146,25 @@ impl AppShell {
             keyboard_view,
             typing_area,
             metrics_panel,
+            settings_view,
             streak: 0,
             current_level,
+            sessions_at_level,
+            level_accuracy_sum,
+            level_summary: None,
+            user_settings,
+            store,
+            rt,
+            session_started_at: chrono::Utc::now(),
+        }
+    }
+
+    fn goal_focus_for_mode(&self, mode: AppMode) -> GoalFocus {
+        match mode {
+            AppMode::Lesson => self.user_settings.lesson_focus,
+            AppMode::Drill => self.user_settings.drill_focus,
+            AppMode::FreeTyping => self.user_settings.free_typing_focus,
+            AppMode::Settings => GoalFocus::Accuracy,
         }
     }
 
@@ -96,7 +173,6 @@ impl AppShell {
         let words = crate::engine::word_lists::words_using_chars(&chars);
 
         if words.is_empty() {
-            // Fallback: just repeat the available characters
             let mut text = String::new();
             let mut i = 0;
             while text.len() < 40 {
@@ -122,9 +198,14 @@ impl AppShell {
     }
 
     fn handle_keystroke(&mut self, typed_char: char, cx: &mut Context<Self>) {
-        // Translate if needed
-        let translated = self.key_mapper.translate(typed_char);
+        // Dismiss level summary on any key press
+        if self.level_summary.is_some() {
+            self.level_summary = None;
+            cx.notify();
+            return;
+        }
 
+        let translated = self.key_mapper.translate(typed_char);
         let result = self.typing_engine.process_key(translated);
 
         match result {
@@ -136,7 +217,6 @@ impl AppShell {
                     cx.notify();
                 });
 
-                // Find the physical key for highlighting
                 let correct_key = {
                     let layout = colemak_dh_layout();
                     layout.key_for_char(translated).map(|(id, _)| id)
@@ -195,7 +275,103 @@ impl AppShell {
     }
 
     fn on_session_complete(&mut self, cx: &mut Context<Self>) {
-        // Generate next text based on mode
+        let now = chrono::Utc::now();
+        let events = self.typing_engine.events();
+        let accuracy = metrics::calculate_accuracy(events);
+        let wpm = metrics::calculate_wpm(events);
+
+        let current_level_for_session = if self.mode == AppMode::Lesson {
+            Some(self.current_level)
+        } else {
+            None
+        };
+
+        // Save the completed session
+        let session = TypingSession {
+            id: uuid::Uuid::new_v4().to_string(),
+            user_id: LOCAL_USER_ID.into(),
+            mode: match self.mode {
+                AppMode::Lesson => SessionMode::Lesson,
+                AppMode::Drill => SessionMode::Drill,
+                _ => SessionMode::FreeTyping,
+            },
+            level: current_level_for_session,
+            started_at: self.session_started_at,
+            ended_at: now,
+            target_text: self.typing_engine.target_text(),
+            typed_text: self.typing_engine.typed_text(),
+            wpm,
+            accuracy,
+            key_events: events.to_vec(),
+        };
+        let _ = self.rt.block_on(self.store.save_session(&session));
+
+        // Save per-key stats
+        let per_key = metrics::per_key_stats(events);
+        let key_stats: Vec<KeyStat> = per_key
+            .iter()
+            .map(|(ch, m)| KeyStat {
+                user_id: LOCAL_USER_ID.into(),
+                character: *ch,
+                total_presses: m.total as u64,
+                correct_presses: m.correct as u64,
+                average_time_ms: m.avg_time_ms,
+                last_updated: now,
+            })
+            .collect();
+        let _ = self.rt.block_on(self.store.update_key_stats(LOCAL_USER_ID, &key_stats));
+
+        // Check for level advancement in Lesson mode
+        let mut advanced = false;
+        if self.mode == AppMode::Lesson {
+            self.sessions_at_level += 1;
+            self.level_accuracy_sum += accuracy;
+
+            let avg_accuracy = self.level_accuracy_sum / self.sessions_at_level as f64;
+
+            if lesson_plan::should_advance(
+                self.current_level,
+                self.sessions_at_level,
+                avg_accuracy,
+                lesson_plan::DEFAULT_ACCURACY_THRESHOLD,
+            ) {
+                let completed_level = self.current_level;
+                self.current_level = (self.current_level + 1).min(lesson_plan::MAX_LEVEL);
+                self.sessions_at_level = 0;
+                self.level_accuracy_sum = 0.0;
+                self.drill_generator.set_level(self.current_level);
+                advanced = true;
+
+                // Show level summary
+                let level_sessions = self.rt.block_on(
+                    self.store.get_sessions_at_level(LOCAL_USER_ID, completed_level)
+                ).unwrap_or_default();
+
+                let desc = lesson_plan::level_description(completed_level);
+                self.level_summary = Some(cx.new(|_cx| {
+                    LevelSummary::new(
+                        completed_level,
+                        self.current_level,
+                        desc,
+                        level_sessions,
+                    )
+                }));
+            }
+
+            // Persist lesson progress
+            let progress = LessonProgress {
+                user_id: LOCAL_USER_ID.into(),
+                current_level: self.current_level,
+                unlocked_chars: lesson_plan::chars_at_level(self.current_level),
+                sessions_at_level: self.sessions_at_level,
+                accuracy_threshold_met: !advanced && (self.level_accuracy_sum / self.sessions_at_level.max(1) as f64) >= lesson_plan::DEFAULT_ACCURACY_THRESHOLD,
+                accuracy_sum: self.level_accuracy_sum,
+                last_updated: now,
+            };
+            let _ = self.rt.block_on(self.store.save_lesson_progress(&progress));
+        }
+
+        // Generate next text
         let next_text = match self.mode {
             AppMode::Lesson => Self::generate_lesson_text(self.current_level),
             AppMode::Drill => {
@@ -214,10 +390,12 @@ impl AppShell {
                 }
                 text
             }
+            AppMode::Settings => return,
         };
 
         self.typing_engine.reset(&next_text);
         self.streak = 0;
+        self.session_started_at = now;
 
         self.typing_area.update(cx, |area, cx| {
             area.reset(&next_text);
@@ -232,19 +410,31 @@ impl AppShell {
             cx.notify();
         });
 
+        let current_level = self.current_level;
+        let sessions_at_level = self.sessions_at_level;
         self.metrics_panel.update(cx, |mp, cx| {
             mp.update(0.0, 0.0, 0, 0.0, 0);
+            mp.set_level(current_level, &lesson_plan::level_description(current_level));
+            mp.set_sessions_at_level(sessions_at_level);
             cx.notify();
         });
     }
 
     fn switch_mode(&mut self, mode: AppMode, cx: &mut Context<Self>) {
+        if mode == AppMode::Settings {
+            self.previous_mode = self.mode;
+            self.mode = AppMode::Settings;
+            cx.notify();
+            return;
+        }
+
         self.mode = mode;
+        self.level_summary = None;
 
         let session_mode = match mode {
             AppMode::Lesson => SessionMode::Lesson,
             AppMode::Drill => SessionMode::Drill,
-            AppMode::FreeTyping => SessionMode::FreeTyping,
+            _ => SessionMode::FreeTyping,
         };
 
         let text = match mode {
@@ -264,10 +454,12 @@ impl AppShell {
                 }
                 text
             }
+            AppMode::Settings => return,
         };
 
         self.typing_engine = TypingEngine::new(&text, session_mode);
         self.streak = 0;
+        self.session_started_at = chrono::Utc::now();
 
         self.typing_area.update(cx, |area, cx| {
             area.reset(&text);
@@ -282,14 +474,41 @@ impl AppShell {
             cx.notify();
         });
 
+        let goal_focus = self.goal_focus_for_mode(mode);
         self.metrics_panel.update(cx, |mp, cx| {
             mp.update(0.0, 0.0, 0, 0.0, 0);
+            mp.set_goal_focus(goal_focus);
             if mode == AppMode::Lesson {
                 mp.set_level(self.current_level, &lesson_plan::level_description(self.current_level));
+                mp.set_sessions_at_level(self.sessions_at_level);
             }
             cx.notify();
         });
 
+        cx.notify();
+    }
+
+    fn close_settings(&mut self, cx: &mut Context<Self>) {
+        // Read settings from the view and persist
+        self.settings_view.update(cx, |view, _cx| {
+            if view.changed {
+                self.user_settings.lesson_focus = view.lesson_focus;
+                self.user_settings.drill_focus = view.drill_focus;
+                self.user_settings.free_typing_focus = view.free_typing_focus;
+                let _ = self.rt.block_on(self.store.save_user_settings(&self.user_settings));
+                view.changed = false;
+            }
+        });
+
+        // Update metrics panel with new goal focus
+        let previous = self.previous_mode;
+        let goal_focus = self.goal_focus_for_mode(previous);
+        self.metrics_panel.update(cx, |mp, cx| {
+            mp.set_goal_focus(goal_focus);
+            cx.notify();
+        });
+
+        self.mode = previous;
         cx.notify();
     }
 
@@ -318,25 +537,34 @@ impl AppShell {
         mode: AppMode,
         cx: &mut Context<Self>,
     ) -> Div {
-        let is_active = self.mode == mode;
-        let bg = if is_active { Theme::blue() } else { Theme::surface0() };
-        let text_color = if is_active { Theme::crust() } else { Theme::text() };
+        let is_active = self.mode == mode || (self.mode == AppMode::Settings && self.previous_mode == mode);
+        let (bg, border, text_color) = if is_active {
+            (Theme::glow_cyan(), Theme::cyan(), Theme::cyan())
+        } else {
+            (Theme::surface0(), Theme::surface1(), Theme::subtext0())
+        };
 
-        div()
+        let mut btn = div()
             .px_3()
             .py_1()
-            .rounded(px(4.0))
+            .rounded(px(2.0))
+            .border_1()
             .bg(bg)
+            .border_color(border)
             .text_color(text_color)
             .text_sm()
-            .cursor_pointer()
-            .on_mouse_down(MouseButton::Left, {
-                let mode = mode;
-                cx.listener(move |this, _event, _window, cx| {
-                    this.switch_mode(mode, cx);
-                })
+            .cursor_pointer();
+
+        if !is_active {
+            btn = btn.hover(|s| s.border_color(Theme::cyan_dim()).text_color(Theme::text()));
+        }
+
+        btn.on_mouse_down(MouseButton::Left, {
+            cx.listener(move |this, _event, _window, cx| {
+                this.switch_mode(mode, cx);
             })
-            .child(label)
+        })
+        .child(label)
     }
 
     fn render_layout_button(
@@ -346,47 +574,245 @@ impl AppShell {
         cx: &mut Context<Self>,
     ) -> Div {
         let is_active = self.physical_layout_kind == kind;
-        let bg = if is_active { Theme::mauve() } else { Theme::surface0() };
-        let text_color = if is_active { Theme::crust() } else { Theme::text() };
+        let (bg, border, text_color) = if is_active {
+            (Theme::glow_cyan(), Theme::amber(), Theme::amber())
+        } else {
+            (Theme::surface0(), Theme::surface1(), Theme::subtext0())
+        };
 
-        div()
+        let mut btn = div()
             .px_3()
             .py_1()
-            .rounded(px(4.0))
+            .rounded(px(2.0))
+            .border_1()
             .bg(bg)
+            .border_color(border)
             .text_color(text_color)
             .text_sm()
-            .cursor_pointer()
-            .on_mouse_down(MouseButton::Left, {
-                let kind = kind;
-                cx.listener(move |this, _event, _window, cx| {
-                    this.switch_physical_layout(kind, cx);
-                })
+            .cursor_pointer();
+
+        if !is_active {
+            btn = btn.hover(|s| s.border_color(Theme::amber_dim()).text_color(Theme::text()));
+        }
+
+        btn.on_mouse_down(MouseButton::Left, {
+            cx.listener(move |this, _event, _window, cx| {
+                this.switch_physical_layout(kind, cx);
             })
-            .child(label)
+        })
+        .child(label)
     }
 }
 
 impl Render for AppShell {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let translation_label = if self.os_is_qwerty {
-            "QWERTY input (translating)"
+            "QWERTY (translating)"
         } else {
-            "Colemak-DH input (native)"
+            "Colemak-DH (native)"
         };
 
-        div()
+        let title_bar = div()
+            .id("title-bar")
+            .flex()
+            .items_center()
+            .justify_between()
+            .w_full()
+            .h(px(34.0))
+            .px_3()
+            .bg(Theme::crust())
+            .border_b_1()
+            .border_color(Theme::cyan_dim())
+            .on_mouse_down(MouseButton::Left, cx.listener(|_this, _event, window, _cx| {
+                window.start_window_move();
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(Theme::cyan_dim())
+                            .child("\u{25C6}") // ◆
+                    )
+                    .child(
+                        div()
+                            .text_sm()
+                            .text_color(Theme::cyan())
+                            .child("COLEMAK-DH TYPING TUTOR")
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(Theme::overlay0())
+                            .child("// TACTICAL TRAINING SYSTEM")
+                    )
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_0()
+                    .child(
+                        div()
+                            .id("btn-minimize")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(34.0))
+                            .h(px(34.0))
+                            .text_lg()
+                            .text_color(Theme::subtext0())
+                            .cursor_pointer()
+                            .hover(|s| s.bg(Theme::surface1()).text_color(Theme::cyan()))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_click(|_, window, _cx| {
+                                window.minimize_window();
+                            })
+                            .child("\u{2500}") // ─
+                    )
+                    .child(
+                        div()
+                            .id("btn-maximize")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(34.0))
+                            .h(px(34.0))
+                            .text_lg()
+                            .text_color(Theme::subtext0())
+                            .cursor_pointer()
+                            .hover(|s| s.bg(Theme::surface1()).text_color(Theme::cyan()))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_click(|_, window, _cx| {
+                                window.zoom_window();
+                            })
+                            .child("\u{25A1}") // □
+                    )
+                    .child(
+                        div()
+                            .id("btn-close")
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .w(px(34.0))
+                            .h(px(34.0))
+                            .text_lg()
+                            .text_color(Theme::subtext0())
+                            .cursor_pointer()
+                            .hover(|s| s.bg(Theme::red()).text_color(gpui::rgb(0xffffff)))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                cx.stop_propagation();
+                            })
+                            .on_click(|_, window, _cx| {
+                                window.remove_window();
+                            })
+                            .child("\u{2715}") // ✕
+                    )
+            );
+
+        let is_settings = self.mode == AppMode::Settings;
+        let toolbar = div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .w_full()
+            .px_4()
+            .py_2()
+            .bg(Theme::mantle())
+            .border_b_1()
+            .border_color(Theme::surface0())
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(Theme::cyan_dim())
+                            .child("MODE")
+                    )
+                    .child(self.render_mode_button("LESSON [F1]", AppMode::Lesson, cx))
+                    .child(self.render_mode_button("DRILL [F2]", AppMode::Drill, cx))
+                    .child(self.render_mode_button("FREE TYPE [F3]", AppMode::FreeTyping, cx))
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(Theme::amber_dim())
+                            .child("LAYOUT")
+                    )
+                    .child(self.render_layout_button("STANDARD", PhysicalLayoutKind::StandardAnsi, cx))
+                    .child(self.render_layout_button("KINESIS 360", PhysicalLayoutKind::Kinesis360Pro, cx))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(Theme::overlay0())
+                            .px_2()
+                            .child(translation_label)
+                    )
+                    .child({
+                        let (bg, border, tc) = if is_settings {
+                            (Theme::glow_cyan(), Theme::amber(), Theme::amber())
+                        } else {
+                            (Theme::surface0(), Theme::surface1(), Theme::subtext0())
+                        };
+                        let mut btn = div()
+                            .px_3()
+                            .py_1()
+                            .rounded(px(2.0))
+                            .border_1()
+                            .bg(bg)
+                            .border_color(border)
+                            .text_color(tc)
+                            .text_sm()
+                            .cursor_pointer();
+                        if !is_settings {
+                            btn = btn.hover(|s| s.border_color(Theme::amber_dim()).text_color(Theme::text()));
+                        }
+                        btn.on_mouse_down(MouseButton::Left, cx.listener(|this, _event, _window, cx| {
+                                if this.mode == AppMode::Settings {
+                                    this.close_settings(cx);
+                                } else {
+                                    this.switch_mode(AppMode::Settings, cx);
+                                }
+                            }))
+                            .child("CONFIG [F4]")
+                    })
+            );
+
+        let mut main = div()
+            .track_focus(&self.focus_handle)
             .size_full()
             .flex()
             .flex_col()
             .bg(Theme::base())
             .text_color(Theme::text())
             .on_key_down(cx.listener(|this, event: &KeyDownEvent, _window, cx| {
-                // Handle mode switching with function keys
                 match &event.keystroke.key {
                     key if key == "f1" => { this.switch_mode(AppMode::Lesson, cx); return; }
                     key if key == "f2" => { this.switch_mode(AppMode::Drill, cx); return; }
                     key if key == "f3" => { this.switch_mode(AppMode::FreeTyping, cx); return; }
+                    key if key == "f4" => {
+                        if this.mode == AppMode::Settings {
+                            this.close_settings(cx);
+                        } else {
+                            this.switch_mode(AppMode::Settings, cx);
+                        }
+                        return;
+                    }
                     key if key == "f5" => {
                         let next = match this.physical_layout_kind {
                             PhysicalLayoutKind::StandardAnsi => PhysicalLayoutKind::Kinesis360Pro,
@@ -395,89 +821,76 @@ impl Render for AppShell {
                         this.switch_physical_layout(next, cx);
                         return;
                     }
+                    key if key == "escape" && this.mode == AppMode::Settings => {
+                        this.close_settings(cx);
+                        return;
+                    }
                     _ => {}
                 }
 
-                // Handle typing input
-                if let Some(key_char) = &event.keystroke.key_char {
-                    if let Some(ch) = key_char.chars().next() {
-                        if !event.keystroke.modifiers.platform
-                            && !event.keystroke.modifiers.control
-                            && !event.keystroke.modifiers.alt
-                        {
-                            this.handle_keystroke(ch, cx);
+                // Handle typing input (not in settings mode)
+                if this.mode != AppMode::Settings {
+                    if let Some(key_char) = &event.keystroke.key_char {
+                        if let Some(ch) = key_char.chars().next() {
+                            if !event.keystroke.modifiers.platform
+                                && !event.keystroke.modifiers.control
+                                && !event.keystroke.modifiers.alt
+                            {
+                                this.handle_keystroke(ch, cx);
+                            }
                         }
                     }
                 }
             }))
-            // Header
-            .child(
+            // Title bar and toolbar
+            .child(title_bar)
+            .child(toolbar);
+
+        if self.mode == AppMode::Settings {
+            // Settings view
+            main = main.child(
                 div()
+                    .flex_1()
                     .flex()
                     .items_center()
-                    .justify_between()
-                    .px_4()
-                    .py_2()
-                    .bg(Theme::mantle())
-                    .border_b_1()
-                    .border_color(Theme::surface0())
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_4()
-                            .child(
-                                div()
-                                    .text_lg()
-                                    .text_color(Theme::blue())
-                                    .child("Colemak-DH Typing Tutor")
-                            )
-                            .child(div().text_color(Theme::surface1()).child("|"))
-                            // Mode buttons
-                            .child(self.render_mode_button("Lesson (F1)", AppMode::Lesson, cx))
-                            .child(self.render_mode_button("Drill (F2)", AppMode::Drill, cx))
-                            .child(self.render_mode_button("Free Type (F3)", AppMode::FreeTyping, cx))
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap_4()
-                            .child(self.render_layout_button("Standard", PhysicalLayoutKind::StandardAnsi, cx))
-                            .child(self.render_layout_button("Kinesis 360", PhysicalLayoutKind::Kinesis360Pro, cx))
-                            .child(div().text_color(Theme::surface1()).child("|"))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(Theme::overlay0())
-                                    .child(translation_label)
-                            )
-                    )
-            )
+                    .justify_center()
+                    .child(self.settings_view.clone())
+            );
+        } else {
             // Metrics
-            .child(
+            main = main.child(
                 div()
                     .px_4()
                     .pt_3()
                     .child(self.metrics_panel.clone())
-            )
-            // Typing area
-            .child(
-                div()
-                    .flex_1()
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .justify_center()
-                    .px_8()
-                    .gap_4()
-                    .child(self.typing_area.clone())
-            )
+            );
+
+            // Content area: typing area + optional level summary overlay
+            let mut content = div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .px_8()
+                .gap_4();
+
+            if let Some(ref summary) = self.level_summary {
+                content = content.child(summary.clone());
+            } else {
+                content = content.child(self.typing_area.clone());
+            }
+
+            main = main.child(content);
+
             // Keyboard
-            .child(
+            main = main.child(
                 div()
                     .pb_4()
                     .child(self.keyboard_view.clone())
-            )
+            );
+        }
+
+        main
     }
 }

@@ -20,6 +20,9 @@ pub trait Storage: Send + Sync {
     /// Get all sessions for a user, ordered by timestamp descending
     async fn get_sessions(&self, user_id: &str, limit: u32) -> Result<Vec<TypingSession>>;
 
+    /// Get sessions at a specific lesson level
+    async fn get_sessions_at_level(&self, user_id: &str, level: u32) -> Result<Vec<TypingSession>>;
+
     /// Get aggregated per-key statistics for a user
     async fn get_key_stats(&self, user_id: &str) -> Result<Vec<KeyStat>>;
 
@@ -37,4 +40,10 @@ pub trait Storage: Send + Sync {
 
     /// Update spaced repetition data for a key
     async fn update_sr_entry(&self, entry: &SpacedRepetitionEntry) -> Result<()>;
+
+    /// Get user settings
+    async fn get_user_settings(&self, user_id: &str) -> Result<UserSettings>;
+
+    /// Save user settings
+    async fn save_user_settings(&self, settings: &UserSettings) -> Result<()>;
 }

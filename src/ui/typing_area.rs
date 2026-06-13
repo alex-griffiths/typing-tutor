@@ -57,15 +57,13 @@ impl TypingArea {
 
 impl Render for TypingArea {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        // Build the character display
-        // Show target text with coloring based on typing progress
         let mut text_container = div().flex().flex_wrap().gap_0().px_6().py_4();
 
         for (i, &target_char) in self.target.iter().enumerate() {
             let display_char = if target_char == ' ' { '\u{00B7}' } else { target_char };
 
             if i < self.cursor {
-                // Already typed correctly
+                // Already typed correctly — green with slight glow feel
                 text_container = text_container.child(
                     div()
                         .text_xl()
@@ -73,18 +71,18 @@ impl Render for TypingArea {
                         .child(display_char.to_string()),
                 );
             } else if i == self.cursor {
-                // Current position - show cursor
+                // Current position — cyan cursor block
                 text_container = text_container.child(
                     div()
                         .text_xl()
-                        .text_color(Theme::text())
-                        .bg(Theme::surface1())
+                        .text_color(Theme::crust())
+                        .bg(Theme::cyan())
                         .rounded(px(2.0))
-                        .px(px(1.0))
+                        .px(px(2.0))
                         .child(display_char.to_string()),
                 );
             } else {
-                // Not yet reached
+                // Not yet reached — dim
                 text_container = text_container.child(
                     div()
                         .text_xl()
@@ -97,9 +95,9 @@ impl Render for TypingArea {
         div()
             .w_full()
             .bg(Theme::mantle())
-            .rounded(px(8.0))
+            .rounded(px(4.0))
             .border_1()
-            .border_color(Theme::surface0())
+            .border_color(Theme::cyan_dim())
             .py_4()
             .child(text_container)
     }

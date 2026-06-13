@@ -67,19 +67,18 @@ impl KeyboardView {
             .char_for_key(key.id, false)
             .map(|c| {
                 if c == ' ' {
-                    "Space".to_string()
+                    "SPACE".to_string()
                 } else {
                     c.to_uppercase().to_string()
                 }
             })
             .unwrap_or_else(|| {
-                // For modifier keys, use their name
                 match key.id {
-                    "Tab" => "Tab".to_string(),
-                    "CapsLock" => "Caps".to_string(),
-                    "ShiftLeft" | "ShiftRight" => "Shift".to_string(),
-                    "Enter" => "Enter".to_string(),
-                    "Backspace" => "Bksp".to_string(),
+                    "Tab" => "TAB".to_string(),
+                    "CapsLock" => "CAPS".to_string(),
+                    "ShiftLeft" | "ShiftRight" => "SHIFT".to_string(),
+                    "Enter" => "ENTER".to_string(),
+                    "Backspace" => "BKSP".to_string(),
                     _ => key.id.to_string(),
                 }
             });
@@ -93,11 +92,10 @@ impl KeyboardView {
         } else if is_incorrect {
             Theme::red()
         } else if is_highlighted {
-            Theme::yellow()
+            Theme::cyan()
         } else if key.is_home && self.show_finger_hints {
-            // Subtle finger color for home row
             let mut color = Theme::finger_color(&key.finger);
-            color.a = 0.3;
+            color.a = 0.15;
             color
         } else {
             Theme::surface0()
@@ -105,12 +103,24 @@ impl KeyboardView {
 
         let text_color = if is_highlighted || is_correct || is_incorrect {
             Theme::crust()
+        } else if key.is_home && self.show_finger_hints {
+            let mut color = Theme::finger_color(&key.finger);
+            color.a = 0.8;
+            color
         } else {
-            Theme::text()
+            Theme::subtext0()
         };
 
-        let border_color = if key.is_home && self.show_finger_hints {
-            Theme::finger_color(&key.finger)
+        let border_color = if is_highlighted {
+            Theme::cyan()
+        } else if is_correct {
+            Theme::green()
+        } else if is_incorrect {
+            Theme::red()
+        } else if key.is_home && self.show_finger_hints {
+            let mut color = Theme::finger_color(&key.finger);
+            color.a = 0.4;
+            color
         } else {
             Theme::surface1()
         };
@@ -129,14 +139,13 @@ impl KeyboardView {
             .items_center()
             .justify_center()
             .text_color(text_color)
-            .text_sm()
+            .text_xs()
             .child(label)
     }
 }
 
 impl Render for KeyboardView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Calculate the bounding box
         let key_size = Theme::key_size();
         let gap = Theme::key_gap();
 

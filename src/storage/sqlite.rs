@@ -27,6 +27,7 @@ impl SqliteStore {
 
         let store = Self { pool };
         store.initialize_schema().await?;
+        store.run_migrations().await?;
         Ok(store)
     }
 
@@ -42,6 +43,7 @@ impl SqliteStore {
                 id TEXT PRIMARY KEY,
                 user_id TEXT NOT NULL,
                 mode TEXT NOT NULL,
+                level INTEGER,
                 started_at TEXT NOT NULL,
                 ended_at TEXT NOT NULL,
                 target_text TEXT NOT NULL,
@@ -82,6 +84,7 @@ impl SqliteStore {
                 unlocked_chars TEXT NOT NULL DEFAULT '[]',
                 sessions_at_level INTEGER NOT NULL DEFAULT 0,
                 accuracy_threshold_met INTEGER NOT NULL DEFAULT 0,
+                accuracy_sum REAL NOT NULL DEFAULT 0.0,
                 last_updated TEXT NOT NULL
             );
             "#,
@@ -106,29 +109,99 @@ impl SqliteStore {
         .execute(&self.pool)
         .await?;
 
+        sqlx::query(
+            r#"
+            CREATE TABLE IF NOT EXISTS user_settings (
+                user_id TEXT PRIMARY KEY,
+                lesson_focus TEXT NOT NULL DEFAULT 'accuracy',
+                drill_focus TEXT NOT NULL DEFAULT 'accuracy',
+                free_typing_focus TEXT NOT NULL DEFAULT 'speed'
+            );
+            "#,
+        )
+        .execute(&self.pool)
+        .await?;
+
+        Ok(())
+    }
+
+    /// Run schema migrations for existing databases.
+    async fn run_migrations(&self) -> Result<()> {
+        // Add level column to sessions if not present (migration for pre-existing databases)
+        let _ = sqlx::query("ALTER TABLE sessions ADD COLUMN level INTEGER")
+            .execute(&self.pool)
+            .await;
         Ok(())
     }
 }
 
+fn parse_mode(s: &str) -> SessionMode {
+    match s {
+        "lesson" => SessionMode::Lesson,
+        "drill" => SessionMode::Drill,
+        _ => SessionMode::FreeTyping,
+    }
+}
+
+fn mode_str(mode: SessionMode) -> &'static str {
+    match mode {
+        SessionMode::Lesson => "lesson",
+        SessionMode::Drill => "drill",
+        SessionMode::FreeTyping => "free_typing",
+    }
+}
+
+fn parse_focus(s: &str) -> GoalFocus {
+    match s {
+        "speed" => GoalFocus::Speed,
+        _ => GoalFocus::Accuracy,
+    }
+}
+
+fn focus_str(focus: GoalFocus) -> &'static str {
+    match focus {
+        GoalFocus::Accuracy => "accuracy",
+        GoalFocus::Speed => "speed",
+    }
+}
+
+fn row_to_session(row: &sqlx::sqlite::SqliteRow) -> Result<TypingSession> {
+    let mode_s: String = row.get("mode");
+    let started_at_str: String = row.get("started_at");
+    let ended_at_str: String = row.get("ended_at");
+    let key_events_json: String = row.get("key_events_json");
+    let level: Option<i32> = row.try_get("level").ok();
+
+    Ok(TypingSession {
+        id: row.get("id"),
+        user_id: row.get("user_id"),
+        mode: parse_mode(&mode_s),
+        level: level.map(|l| l as u32),
+        started_at: chrono::DateTime::parse_from_rfc3339(&started_at_str)?.with_timezone(&chrono::Utc),
+        ended_at: chrono::DateTime::parse_from_rfc3339(&ended_at_str)?.with_timezone(&chrono::Utc),
+        target_text: row.get("target_text"),
+        typed_text: row.get("typed_text"),
+        wpm: row.get("wpm"),
+        accuracy: row.get("accuracy"),
+        key_events: serde_json::from_str(&key_events_json)?,
+    })
+}
+
 impl Storage for SqliteStore {
     async fn save_session(&self, session: &TypingSession) -> Result<()> {
-        let mode = match session.mode {
-            SessionMode::Lesson => "lesson",
-            SessionMode::Drill => "drill",
-            SessionMode::FreeTyping => "free_typing",
-        };
         let key_events_json = serde_json::to_string(&session.key_events)?;
 
         sqlx::query(
             r#"
-            INSERT INTO sessions (id, user_id, mode, started_at, ended_at,
+            INSERT INTO sessions (id, user_id, mode, level, started_at, ended_at,
                                   target_text, typed_text, wpm, accuracy, key_events_json)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             "#,
         )
         .bind(&session.id)
         .bind(&session.user_id)
-        .bind(mode)
+        .bind(mode_str(session.mode))
+        .bind(session.level.map(|l| l as i32))
         .bind(session.started_at.to_rfc3339())
         .bind(session.ended_at.to_rfc3339())
         .bind(&session.target_text)
@@ -145,7 +218,7 @@ impl Storage for SqliteStore {
     async fn get_sessions(&self, user_id: &str, limit: u32) -> Result<Vec<TypingSession>> {
         let rows = sqlx::query(
             r#"
-            SELECT id, user_id, mode, started_at, ended_at,
+            SELECT id, user_id, mode, level, started_at, ended_at,
                    target_text, typed_text, wpm, accuracy, key_events_json
             FROM sessions
             WHERE user_id = ?
@@ -158,33 +231,25 @@ impl Storage for SqliteStore {
         .fetch_all(&self.pool)
         .await?;
 
-        let mut sessions = Vec::new();
-        for row in rows {
-            let mode_str: String = row.get("mode");
-            let mode = match mode_str.as_str() {
-                "lesson" => SessionMode::Lesson,
-                "drill" => SessionMode::Drill,
-                _ => SessionMode::FreeTyping,
-            };
-            let started_at_str: String = row.get("started_at");
-            let ended_at_str: String = row.get("ended_at");
-            let key_events_json: String = row.get("key_events_json");
+        rows.iter().map(row_to_session).collect()
+    }
 
-            sessions.push(TypingSession {
-                id: row.get("id"),
-                user_id: row.get("user_id"),
-                mode,
-                started_at: chrono::DateTime::parse_from_rfc3339(&started_at_str)?.with_timezone(&chrono::Utc),
-                ended_at: chrono::DateTime::parse_from_rfc3339(&ended_at_str)?.with_timezone(&chrono::Utc),
-                target_text: row.get("target_text"),
-                typed_text: row.get("typed_text"),
-                wpm: row.get("wpm"),
-                accuracy: row.get("accuracy"),
-                key_events: serde_json::from_str(&key_events_json)?,
-            });
-        }
+    async fn get_sessions_at_level(&self, user_id: &str, level: u32) -> Result<Vec<TypingSession>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT id, user_id, mode, level, started_at, ended_at,
+                   target_text, typed_text, wpm, accuracy, key_events_json
+            FROM sessions
+            WHERE user_id = ? AND level = ? AND mode = 'lesson'
+            ORDER BY started_at ASC
+            "#,
+        )
+        .bind(user_id)
+        .bind(level as i32)
+        .fetch_all(&self.pool)
+        .await?;
 
-        Ok(sessions)
+        rows.iter().map(row_to_session).collect()
     }
 
     async fn get_key_stats(&self, user_id: &str) -> Result<Vec<KeyStat>> {
@@ -261,6 +326,7 @@ impl Storage for SqliteStore {
                     unlocked_chars: serde_json::from_str(&unlocked_json)?,
                     sessions_at_level: row.get::<i32, _>("sessions_at_level") as u32,
                     accuracy_threshold_met: threshold_met != 0,
+                    accuracy_sum: row.get("accuracy_sum"),
                     last_updated: chrono::DateTime::parse_from_rfc3339(&last_updated_str)?
                         .with_timezone(&chrono::Utc),
                 }))
@@ -275,13 +341,15 @@ impl Storage for SqliteStore {
         sqlx::query(
             r#"
             INSERT INTO lesson_progress (user_id, current_level, unlocked_chars,
-                                          sessions_at_level, accuracy_threshold_met, last_updated)
-            VALUES (?, ?, ?, ?, ?, ?)
+                                          sessions_at_level, accuracy_threshold_met,
+                                          accuracy_sum, last_updated)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(user_id) DO UPDATE SET
                 current_level = excluded.current_level,
                 unlocked_chars = excluded.unlocked_chars,
                 sessions_at_level = excluded.sessions_at_level,
                 accuracy_threshold_met = excluded.accuracy_threshold_met,
+                accuracy_sum = excluded.accuracy_sum,
                 last_updated = excluded.last_updated
             "#,
         )
@@ -290,6 +358,7 @@ impl Storage for SqliteStore {
         .bind(&unlocked_json)
         .bind(progress.sessions_at_level as i32)
         .bind(progress.accuracy_threshold_met as i32)
+        .bind(progress.accuracy_sum)
         .bind(progress.last_updated.to_rfc3339())
         .execute(&self.pool)
         .await?;
@@ -353,6 +422,57 @@ impl Storage for SqliteStore {
 
         Ok(())
     }
+
+    async fn get_user_settings(&self, user_id: &str) -> Result<UserSettings> {
+        let row = sqlx::query(
+            "SELECT * FROM user_settings WHERE user_id = ?",
+        )
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await?;
+
+        match row {
+            Some(row) => {
+                let lesson: String = row.get("lesson_focus");
+                let drill: String = row.get("drill_focus");
+                let free: String = row.get("free_typing_focus");
+
+                Ok(UserSettings {
+                    user_id: row.get("user_id"),
+                    lesson_focus: parse_focus(&lesson),
+                    drill_focus: parse_focus(&drill),
+                    free_typing_focus: parse_focus(&free),
+                })
+            }
+            None => Ok(UserSettings {
+                user_id: user_id.into(),
+                lesson_focus: GoalFocus::Accuracy,
+                drill_focus: GoalFocus::Accuracy,
+                free_typing_focus: GoalFocus::Speed,
+            }),
+        }
+    }
+
+    async fn save_user_settings(&self, settings: &UserSettings) -> Result<()> {
+        sqlx::query(
+            r#"
+            INSERT INTO user_settings (user_id, lesson_focus, drill_focus, free_typing_focus)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(user_id) DO UPDATE SET
+                lesson_focus = excluded.lesson_focus,
+                drill_focus = excluded.drill_focus,
+                free_typing_focus = excluded.free_typing_focus
+            "#,
+        )
+        .bind(&settings.user_id)
+        .bind(focus_str(settings.lesson_focus))
+        .bind(focus_str(settings.drill_focus))
+        .bind(focus_str(settings.free_typing_focus))
+        .execute(&self.pool)
+        .await?;
+
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -373,6 +493,7 @@ mod tests {
             id: "test-1".into(),
             user_id: LOCAL_USER_ID.into(),
             mode: SessionMode::Lesson,
+            level: Some(0),
             started_at: now,
             ended_at: now + chrono::Duration::seconds(60),
             target_text: "hello".into(),
@@ -396,6 +517,7 @@ mod tests {
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].id, "test-1");
         assert_eq!(sessions[0].wpm, 60.0);
+        assert_eq!(sessions[0].level, Some(0));
         assert_eq!(sessions[0].key_events.len(), 1);
     }
 
@@ -442,6 +564,7 @@ mod tests {
             unlocked_chars: vec!['n', 'e', 'i', 'o', 't', 's'],
             sessions_at_level: 2,
             accuracy_threshold_met: false,
+            accuracy_sum: 1.92,
             last_updated: now,
         };
         store.save_lesson_progress(&progress).await.unwrap();
@@ -511,6 +634,7 @@ mod tests {
                 id: format!("session-{i}"),
                 user_id: LOCAL_USER_ID.into(),
                 mode: SessionMode::FreeTyping,
+                level: None,
                 started_at: now + chrono::Duration::minutes(i),
                 ended_at: now + chrono::Duration::minutes(i + 1),
                 target_text: "test".into(),
@@ -529,5 +653,73 @@ mod tests {
         assert_eq!(sessions[0].id, "session-4");
         assert_eq!(sessions[1].id, "session-3");
         assert_eq!(sessions[2].id, "session-2");
+    }
+
+    #[tokio::test]
+    async fn test_user_settings() {
+        let store = test_store().await;
+
+        // Default settings
+        let settings = store.get_user_settings(LOCAL_USER_ID).await.unwrap();
+        assert_eq!(settings.lesson_focus, GoalFocus::Accuracy);
+        assert_eq!(settings.free_typing_focus, GoalFocus::Speed);
+
+        // Save custom settings
+        let custom = UserSettings {
+            user_id: LOCAL_USER_ID.into(),
+            lesson_focus: GoalFocus::Speed,
+            drill_focus: GoalFocus::Accuracy,
+            free_typing_focus: GoalFocus::Accuracy,
+        };
+        store.save_user_settings(&custom).await.unwrap();
+
+        let retrieved = store.get_user_settings(LOCAL_USER_ID).await.unwrap();
+        assert_eq!(retrieved.lesson_focus, GoalFocus::Speed);
+        assert_eq!(retrieved.free_typing_focus, GoalFocus::Accuracy);
+    }
+
+    #[tokio::test]
+    async fn test_sessions_at_level() {
+        let store = test_store().await;
+        let now = Utc::now();
+
+        for i in 0..3 {
+            let session = TypingSession {
+                id: format!("lesson-{i}"),
+                user_id: LOCAL_USER_ID.into(),
+                mode: SessionMode::Lesson,
+                level: Some(2),
+                started_at: now + chrono::Duration::minutes(i),
+                ended_at: now + chrono::Duration::minutes(i + 1),
+                target_text: "test".into(),
+                typed_text: "test".into(),
+                wpm: 40.0,
+                accuracy: 0.96,
+                key_events: vec![],
+            };
+            store.save_session(&session).await.unwrap();
+        }
+
+        // Also add a session at a different level
+        let other = TypingSession {
+            id: "lesson-other".into(),
+            user_id: LOCAL_USER_ID.into(),
+            mode: SessionMode::Lesson,
+            level: Some(3),
+            started_at: now + chrono::Duration::minutes(5),
+            ended_at: now + chrono::Duration::minutes(6),
+            target_text: "test".into(),
+            typed_text: "test".into(),
+            wpm: 45.0,
+            accuracy: 0.98,
+            key_events: vec![],
+        };
+        store.save_session(&other).await.unwrap();
+
+        let level2 = store.get_sessions_at_level(LOCAL_USER_ID, 2).await.unwrap();
+        assert_eq!(level2.len(), 3);
+        // Should be ordered by started_at ASC
+        assert_eq!(level2[0].id, "lesson-0");
+        assert_eq!(level2[2].id, "lesson-2");
     }
 }

@@ -149,6 +149,7 @@ async fn test_storage_session_roundtrip() {
         id: "integration-test-1".into(),
         user_id: LOCAL_USER_ID.into(),
         mode: SessionMode::FreeTyping,
+        level: None,
         started_at: now,
         ended_at: now + chrono::Duration::seconds(30),
         target_text: "hello".into(),
@@ -182,6 +183,7 @@ async fn test_lesson_progress_flow() {
         unlocked_chars: lesson_plan::chars_at_level(2),
         sessions_at_level: 0,
         accuracy_threshold_met: false,
+        accuracy_sum: 0.0,
         last_updated: now,
     };
     store.save_lesson_progress(&progress).await.unwrap();

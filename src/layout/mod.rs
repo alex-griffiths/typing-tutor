@@ -129,7 +129,7 @@ impl LogicalLayout {
     }
 
     /// Find the physical key ID that produces a given character
-    pub fn key_for_char(&self, ch: char) -> Option<(&str, bool)> {
+    pub fn key_for_char(&self, ch: char) -> Option<(&'static str, bool)> {
         for m in &self.mappings {
             if m.base == ch {
                 return Some((m.key_id, false));

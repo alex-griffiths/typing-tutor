@@ -268,7 +268,7 @@ impl AppShell {
                     });
                 }
             }
-            KeystrokeResult::AlreadyFinished => {}
+            KeystrokeResult::AlreadyFinished | KeystrokeResult::Ignored => return,
         }
 
         // Update metrics

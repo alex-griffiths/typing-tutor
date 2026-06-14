@@ -32,6 +32,8 @@ pub enum KeystrokeResult {
     Finished,
     /// Session was already finished
     AlreadyFinished,
+    /// Keystroke was silently ignored (e.g. leading space)
+    Ignored,
 }
 
 impl TypingEngine {
@@ -62,6 +64,14 @@ impl TypingEngine {
         }
 
         let expected = self.target[self.cursor];
+
+        // Ignore leading spaces: when a session starts (or restarts), the user
+        // often has a lingering space press from the previous round.  Don't
+        // penalise that — just swallow the keystroke silently.
+        if self.cursor == 0 && typed_char == ' ' && expected != ' ' {
+            return KeystrokeResult::Ignored;
+        }
+
         let correct = typed_char == expected;
         let now = Utc::now();
         let now_ms = now.timestamp_millis();
@@ -275,6 +285,29 @@ mod tests {
         assert_eq!(engine.process_key('a'), KeystrokeResult::Correct);
         assert_eq!(engine.process_key(' '), KeystrokeResult::Correct);
         assert_eq!(engine.process_key('b'), KeystrokeResult::Finished);
+    }
+
+    #[test]
+    fn test_leading_space_ignored() {
+        let mut engine = TypingEngine::new("abc", SessionMode::Lesson);
+        // Space at cursor 0 when expected != ' ' should be silently ignored
+        assert_eq!(engine.process_key(' '), KeystrokeResult::Ignored);
+        assert_eq!(engine.cursor(), 0); // cursor didn't move
+        assert_eq!(engine.events().len(), 0); // no event recorded
+        assert_eq!(engine.error_count(), 0);
+
+        // Normal typing still works after
+        assert_eq!(engine.process_key('a'), KeystrokeResult::Correct);
+        assert_eq!(engine.cursor(), 1);
+    }
+
+    #[test]
+    fn test_leading_space_not_ignored_when_expected() {
+        let mut engine = TypingEngine::new(" ab", SessionMode::Lesson);
+        // Space at cursor 0 when expected == ' ' should count normally
+        assert_eq!(engine.process_key(' '), KeystrokeResult::Correct);
+        assert_eq!(engine.cursor(), 1);
+        assert_eq!(engine.events().len(), 1);
     }
 
     #[test]

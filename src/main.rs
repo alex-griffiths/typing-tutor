@@ -108,12 +108,14 @@ fn main() {
         gpui_component::init(cx);
         gpui_component::theme::Theme::change(gpui_component::theme::ThemeMode::Dark, None, cx);
 
-        // Load Quantico font
+        // Load fonts
         let fonts = vec![
             Cow::Borrowed(include_bytes!("../assets/fonts/Quantico-Regular.ttf") as &[u8]),
             Cow::Borrowed(include_bytes!("../assets/fonts/Quantico-Bold.ttf") as &[u8]),
             Cow::Borrowed(include_bytes!("../assets/fonts/Quantico-Italic.ttf") as &[u8]),
             Cow::Borrowed(include_bytes!("../assets/fonts/Quantico-BoldItalic.ttf") as &[u8]),
+            Cow::Borrowed(include_bytes!("../assets/fonts/AnonymousPro-Regular.ttf") as &[u8]),
+            Cow::Borrowed(include_bytes!("../assets/fonts/AnonymousPro-Bold.ttf") as &[u8]),
         ];
         cx.text_system()
             .add_fonts(fonts)

@@ -6,6 +6,9 @@ use crate::ui::theme::Theme;
 const VISIBLE_BEHIND: usize = 15;
 const VISIBLE_AHEAD: usize = 50;
 
+/// Font family for the typing area (monospace for stable cursor)
+const TYPING_FONT: &str = "Anonymous Pro";
+
 /// Displays the target text scrolling horizontally through a fixed cursor position.
 /// Typed characters scroll off to the left, upcoming characters approach from the right.
 pub struct TypingArea {
@@ -71,13 +74,15 @@ impl Render for TypingArea {
         let window_start = self.cursor.saturating_sub(VISIBLE_BEHIND);
         let window_end = (self.cursor + VISIBLE_AHEAD).min(self.target.len());
 
-        // Render characters in the visible window
+        let font = SharedString::from(TYPING_FONT);
+
+        // Render characters in the visible window.
+        // Anonymous Pro is monospace so the cursor stays perfectly stable.
         for i in window_start..window_end {
             let target_char = self.target[i];
             let display = Self::display_char(target_char);
 
             if i < self.cursor {
-                // Already typed — fading out to the left
                 let distance_behind = self.cursor - i;
                 let opacity = if distance_behind <= 3 {
                     0.7
@@ -90,16 +95,14 @@ impl Render for TypingArea {
                 color.a = opacity as f32;
 
                 text_container = text_container.child(
-                    div()
-                        .text_xl()
-                        .text_color(color)
-                        .child(display),
+                    div().text_xl().font_family(font.clone()).font_weight(FontWeight::BOLD).text_color(color).child(display),
                 );
             } else if i == self.cursor {
-                // Current position — cursor block
                 text_container = text_container.child(
                     div()
                         .text_xl()
+                        .font_family(font.clone())
+                        .font_weight(FontWeight::BOLD)
                         .text_color(Theme::crust())
                         .bg(Theme::cyan())
                         .rounded(px(2.0))
@@ -107,7 +110,6 @@ impl Render for TypingArea {
                         .child(display),
                 );
             } else {
-                // Upcoming — gradually brighter as they approach
                 let distance_ahead = i - self.cursor;
                 let color = if distance_ahead <= 5 {
                     Theme::text()
@@ -118,10 +120,7 @@ impl Render for TypingArea {
                 };
 
                 text_container = text_container.child(
-                    div()
-                        .text_xl()
-                        .text_color(color)
-                        .child(display),
+                    div().text_xl().font_family(font.clone()).font_weight(FontWeight::BOLD).text_color(color).child(display),
                 );
             }
         }

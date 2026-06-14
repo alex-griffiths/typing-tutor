@@ -512,6 +512,18 @@ impl AppShell {
         cx.notify();
     }
 
+    fn mode_description(&self) -> &'static str {
+        match self.mode {
+            AppMode::Lesson => "Guided lessons that introduce Colemak-DH keys progressively. \
+                Complete sessions with 95%+ accuracy to advance to the next level.",
+            AppMode::Drill => "Targeted drills that focus on your weakest keys. \
+                The more you struggle with a key, the more it appears.",
+            AppMode::FreeTyping => "Open practice with common English words. \
+                Type at your own pace with no level restrictions.",
+            AppMode::Settings => "",
+        }
+    }
+
     fn switch_physical_layout(&mut self, kind: PhysicalLayoutKind, cx: &mut Context<Self>) {
         self.physical_layout_kind = kind;
         let physical_layout = match kind {
@@ -857,12 +869,22 @@ impl Render for AppShell {
                     .child(self.settings_view.clone())
             );
         } else {
-            // Metrics
+            // Metrics + mode description
             main = main.child(
                 div()
                     .px_4()
                     .pt_3()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
                     .child(self.metrics_panel.clone())
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(Theme::overlay0())
+                            .px_1()
+                            .child(self.mode_description())
+                    )
             );
 
             // Content area: typing area + optional level summary overlay

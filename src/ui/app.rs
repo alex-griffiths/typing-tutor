@@ -54,7 +54,9 @@ pub struct AppShell {
     /// Running accuracy sum across sessions at this level
     level_accuracy_sum: f64,
 
-    /// Best accuracy/WPM per level (for level selector display)
+    /// Average accuracy/WPM per level (for level selector display)
+    level_averages: HashMap<u32, (f64, f64)>,
+    /// Best accuracy/WPM per level (for metrics panel "best" display)
     level_bests: HashMap<u32, (f64, f64)>,
 
     /// Level summary overlay (shown on level advancement)
@@ -102,6 +104,12 @@ impl AppShell {
             .into_iter()
             .map(|lb| (lb.level, (lb.best_accuracy, lb.best_wpm)))
             .collect();
+        let level_averages: HashMap<u32, (f64, f64)> = rt
+            .block_on(store.get_average_stats_per_level(LOCAL_USER_ID))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|la| (la.level, (la.avg_accuracy, la.avg_wpm)))
+            .collect();
         let user_settings = rt.block_on(store.get_user_settings(LOCAL_USER_ID))
             .unwrap_or(UserSettings {
                 user_id: LOCAL_USER_ID.into(),
@@ -129,11 +137,15 @@ impl AppShell {
         let typing_area = cx.new(|_cx| TypingArea::new(&initial_text));
 
         let goal_focus = user_settings.lesson_focus;
+        let best_for_level = level_bests.get(&current_level).copied();
         let metrics_panel = cx.new(|_cx| {
             let mut mp = MetricsPanel::new();
             mp.set_level(current_level, &lesson_plan::level_description(current_level));
             mp.set_sessions_at_level(sessions_at_level);
             mp.set_goal_focus(goal_focus);
+            if let Some((acc, wpm)) = best_for_level {
+                mp.set_best_stats(Some(acc), Some(wpm));
+            }
             mp
         });
 
@@ -162,6 +174,7 @@ impl AppShell {
             current_level,
             sessions_at_level,
             level_accuracy_sum,
+            level_averages,
             level_bests,
             level_summary: None,
             user_settings,
@@ -333,11 +346,16 @@ impl AppShell {
             .collect();
         let _ = self.rt.block_on(self.store.update_key_stats(LOCAL_USER_ID, &key_stats));
 
-        // Update best stats for this level
+        // Update best and average stats for this level
         if self.mode == AppMode::Lesson {
             let entry = self.level_bests.entry(self.current_level).or_insert((0.0, 0.0));
             if accuracy > entry.0 { entry.0 = accuracy; }
             if wpm > entry.1 { entry.1 = wpm; }
+
+            // Reload averages from DB (simplest way to keep them accurate)
+            if let Ok(avgs) = self.rt.block_on(self.store.get_average_stats_per_level(LOCAL_USER_ID)) {
+                self.level_averages = avgs.into_iter().map(|la| (la.level, (la.avg_accuracy, la.avg_wpm))).collect();
+            }
         }
 
         // Check for level advancement in Lesson mode
@@ -431,10 +449,16 @@ impl AppShell {
 
         let current_level = self.current_level;
         let sessions_at_level = self.sessions_at_level;
+        let best_for_level = self.level_bests.get(&current_level).copied();
         self.metrics_panel.update(cx, |mp, cx| {
             mp.update(0.0, 0.0, 0, 0.0, 0);
             mp.set_level(current_level, &lesson_plan::level_description(current_level));
             mp.set_sessions_at_level(sessions_at_level);
+            if let Some((acc, wpm)) = best_for_level {
+                mp.set_best_stats(Some(acc), Some(wpm));
+            } else {
+                mp.set_best_stats(None, None);
+            }
             cx.notify();
         });
     }
@@ -555,10 +579,16 @@ impl AppShell {
             cx.notify();
         });
 
+        let best_for_level = self.level_bests.get(&level).copied();
         self.metrics_panel.update(cx, |mp, cx| {
             mp.update(0.0, 0.0, 0, 0.0, 0);
             mp.set_level(level, &lesson_plan::level_description(level));
             mp.set_sessions_at_level(0);
+            if let Some((acc, wpm)) = best_for_level {
+                mp.set_best_stats(Some(acc), Some(wpm));
+            } else {
+                mp.set_best_stats(None, None);
+            }
             cx.notify();
         });
 
@@ -600,8 +630,8 @@ impl AppShell {
 
         for level in 0..=lesson_plan::MAX_LEVEL {
             let is_current = self.current_level == level;
-            let best = self.level_bests.get(&level);
-            let has_stats = best.is_some();
+            let avg = self.level_averages.get(&level);
+            let has_stats = avg.is_some();
             let new_chars = lesson_plan::new_chars_at_level(level);
 
             let label = if new_chars.is_empty() {
@@ -643,8 +673,8 @@ impl AppShell {
                     .child(div().text_xs().text_color(Theme::overlay0()).child(label));
             }
 
-            // Always show stats row
-            if let Some(&(acc, wpm)) = best {
+            // Always show stats row (averages)
+            if let Some(&(acc, wpm)) = avg {
                 let acc_color = if acc >= 0.95 { Theme::green() } else { Theme::subtext0() };
                 btn = btn.child(
                     div()

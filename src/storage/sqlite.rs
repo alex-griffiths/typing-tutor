@@ -477,6 +477,30 @@ impl Storage for SqliteStore {
             .collect())
     }
 
+    async fn get_average_stats_per_level(&self, user_id: &str) -> Result<Vec<LevelAverage>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT level, AVG(accuracy) as avg_accuracy, AVG(wpm) as avg_wpm
+            FROM sessions
+            WHERE user_id = ? AND mode = 'lesson' AND level IS NOT NULL
+            GROUP BY level
+            ORDER BY level
+            "#,
+        )
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await?;
+
+        Ok(rows
+            .iter()
+            .map(|row| LevelAverage {
+                level: row.get::<i32, _>("level") as u32,
+                avg_accuracy: row.get("avg_accuracy"),
+                avg_wpm: row.get("avg_wpm"),
+            })
+            .collect())
+    }
+
     async fn save_user_settings(&self, settings: &UserSettings) -> Result<()> {
         sqlx::query(
             r#"

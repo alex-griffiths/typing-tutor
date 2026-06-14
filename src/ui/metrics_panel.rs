@@ -14,6 +14,8 @@ pub struct MetricsPanel {
     level_description: Option<String>,
     sessions_at_level: u32,
     goal_focus: GoalFocus,
+    best_accuracy: Option<f64>,
+    best_wpm: Option<f64>,
 }
 
 impl MetricsPanel {
@@ -28,6 +30,8 @@ impl MetricsPanel {
             level_description: None,
             sessions_at_level: 0,
             goal_focus: GoalFocus::Accuracy,
+            best_accuracy: None,
+            best_wpm: None,
         }
     }
 
@@ -59,7 +63,19 @@ impl MetricsPanel {
         self.goal_focus = focus;
     }
 
-    fn render_stat(&self, label: &str, value: String, color: Hsla, primary: bool) -> Div {
+    pub fn set_best_stats(&mut self, accuracy: Option<f64>, wpm: Option<f64>) {
+        self.best_accuracy = accuracy;
+        self.best_wpm = wpm;
+    }
+
+    fn render_stat(
+        &self,
+        label: &str,
+        value: String,
+        color: Hsla,
+        primary: bool,
+        best: Option<String>,
+    ) -> Div {
         let value_el = if primary {
             div().text_2xl().text_color(color)
         } else {
@@ -78,7 +94,7 @@ impl MetricsPanel {
             div()
         };
 
-        div()
+        let mut stat = div()
             .flex()
             .flex_col()
             .items_center()
@@ -92,7 +108,18 @@ impl MetricsPanel {
             )
             .child(
                 container.child(value_el.child(value)),
-            )
+            );
+
+        if let Some(best_val) = best {
+            stat = stat.child(
+                div()
+                    .text_xs()
+                    .text_color(Theme::overlay0())
+                    .child(format!("best: {best_val}")),
+            );
+        }
+
+        stat
     }
 }
 
@@ -117,17 +144,22 @@ impl Render for MetricsPanel {
         let progress_pct = (self.progress * 100.0).round() as u32;
         let focus_accuracy = self.goal_focus == GoalFocus::Accuracy;
 
+        let best_wpm_str = self.best_wpm.map(|w| format!("{:.0}", w));
+        let best_acc_str = self.best_accuracy.map(|a| format!("{:.0}%", a * 100.0));
+
         let wpm_stat = self.render_stat(
             "WPM",
             format!("{:.0}", self.wpm),
             wpm_color,
             !focus_accuracy,
+            best_wpm_str,
         );
         let accuracy_stat = self.render_stat(
             "ACC",
             format!("{:.0}%", self.accuracy * 100.0),
             accuracy_color,
             focus_accuracy,
+            best_acc_str,
         );
 
         // Put the primary metric first
@@ -138,13 +170,14 @@ impl Render for MetricsPanel {
             stats = stats.child(wpm_stat).child(accuracy_stat);
         }
         stats = stats
-            .child(self.render_stat("ERR", self.errors.to_string(), Theme::red(), false))
-            .child(self.render_stat("STREAK", self.streak.to_string(), Theme::mauve(), false))
+            .child(self.render_stat("ERR", self.errors.to_string(), Theme::red(), false, None))
+            .child(self.render_stat("STREAK", self.streak.to_string(), Theme::mauve(), false, None))
             .child(self.render_stat(
                 "PROGRESS",
                 format!("{progress_pct}%"),
                 Theme::cyan(),
                 false,
+                None,
             ));
 
         let mut container = div()

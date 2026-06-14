@@ -44,6 +44,9 @@ pub trait Storage: Send + Sync {
     /// Get best accuracy and WPM per lesson level
     async fn get_best_stats_per_level(&self, user_id: &str) -> Result<Vec<LevelBest>>;
 
+    /// Get average accuracy and WPM per lesson level
+    async fn get_average_stats_per_level(&self, user_id: &str) -> Result<Vec<LevelAverage>>;
+
     /// Get user settings
     async fn get_user_settings(&self, user_id: &str) -> Result<UserSettings>;
 

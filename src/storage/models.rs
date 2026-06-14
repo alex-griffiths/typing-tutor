@@ -109,6 +109,14 @@ pub struct LevelBest {
     pub best_wpm: f64,
 }
 
+/// Average performance stats for a lesson level
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LevelAverage {
+    pub level: u32,
+    pub avg_accuracy: f64,
+    pub avg_wpm: f64,
+}
+
 /// Spaced repetition data for a single key (SM-2 variant)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SpacedRepetitionEntry {

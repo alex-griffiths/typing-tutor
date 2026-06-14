@@ -14,6 +14,7 @@ use crate::storage::Storage;
 use crate::ui::keyboard_view::KeyboardView;
 use crate::ui::level_summary::LevelSummary;
 use crate::ui::metrics_panel::MetricsPanel;
+use crate::ui::session_results::SessionResults;
 use crate::ui::settings_view::SettingsView;
 use crate::ui::theme::Theme;
 use crate::ui::typing_area::TypingArea;
@@ -59,6 +60,8 @@ pub struct AppShell {
     /// Best accuracy/WPM per level (for metrics panel "best" display)
     level_bests: HashMap<u32, (f64, f64)>,
 
+    /// Session results overlay (shown after completing a lesson session)
+    session_results: Option<Entity<SessionResults>>,
     /// Level summary overlay (shown on level advancement)
     level_summary: Option<Entity<LevelSummary>>,
 
@@ -176,6 +179,7 @@ impl AppShell {
             level_accuracy_sum,
             level_averages,
             level_bests,
+            session_results: None,
             level_summary: None,
             user_settings,
             store,
@@ -193,17 +197,25 @@ impl AppShell {
         }
     }
 
+    const LESSON_WORD_COUNT: usize = 50;
+
     fn generate_lesson_text(level: u32) -> String {
         let chars = lesson_plan::chars_at_level(level);
         let words = crate::engine::word_lists::words_using_chars(&chars);
 
         if words.is_empty() {
+            // No real words available at this level — generate bigram groups
             let mut text = String::new();
             let mut i = 0;
-            while text.len() < 40 {
-                text.push(chars[i % chars.len()]);
-                i += 1;
-                if i % 5 == 0 {
+            let target_groups = Self::LESSON_WORD_COUNT;
+            let mut groups = 0;
+            while groups < target_groups {
+                for _ in 0..5 {
+                    text.push(chars[i % chars.len()]);
+                    i += 1;
+                }
+                groups += 1;
+                if groups < target_groups {
                     text.push(' ');
                 }
             }
@@ -212,17 +224,26 @@ impl AppShell {
             use rand::seq::SliceRandom;
             let mut rng = rand::thread_rng();
             let mut text = String::new();
-            while text.len() < 60 {
+            let mut word_count = 0;
+            while word_count < Self::LESSON_WORD_COUNT {
                 if !text.is_empty() {
                     text.push(' ');
                 }
                 text.push_str(words.choose(&mut rng).unwrap());
+                word_count += 1;
             }
             text
         }
     }
 
     fn handle_keystroke(&mut self, typed_char: char, cx: &mut Context<Self>) {
+        // Dismiss session results on any key press
+        if self.session_results.is_some() {
+            self.session_results = None;
+            cx.notify();
+            return;
+        }
+
         // Dismiss level summary on any key press
         if self.level_summary.is_some() {
             self.level_summary = None;
@@ -406,9 +427,32 @@ impl AppShell {
                 last_updated: now,
             };
             let _ = self.rt.block_on(self.store.save_lesson_progress(&progress));
+
+            // Show session results (unless level summary is already showing)
+            if !advanced {
+                let word_count = self.typing_engine.target_text().split_whitespace().count();
+                let duration_secs = (now - self.session_started_at).num_milliseconds() as f64 / 1000.0;
+                let best = self.level_bests.get(&self.current_level).copied();
+                let desc = lesson_plan::level_description(self.current_level);
+                let session_events = self.typing_engine.events().to_vec();
+                self.session_results = Some(cx.new(|_cx| {
+                    SessionResults::new(
+                        wpm,
+                        accuracy,
+                        self.typing_engine.error_count(),
+                        word_count,
+                        duration_secs,
+                        self.current_level,
+                        desc,
+                        best.map(|(a, _)| a),
+                        best.map(|(_, w)| w),
+                        &session_events,
+                    )
+                }));
+            }
         }
 
-        // Generate next text
+        // Prepare next session text
         let next_text = match self.mode {
             AppMode::Lesson => Self::generate_lesson_text(self.current_level),
             AppMode::Drill => {
@@ -473,6 +517,7 @@ impl AppShell {
 
         self.mode = mode;
         self.level_summary = None;
+        self.session_results = None;
 
         let session_mode = match mode {
             AppMode::Lesson => SessionMode::Lesson,
@@ -989,6 +1034,7 @@ impl Render for AppShell {
 
         let mut main = div()
             .track_focus(&self.focus_handle)
+            .relative()
             .size_full()
             .flex()
             .flex_col()
@@ -1097,6 +1143,32 @@ impl Render for AppShell {
                     .pb_4()
                     .child(self.keyboard_view.clone())
             );
+
+            // Session results floating modal
+            if let Some(ref results) = self.session_results {
+                main = main.child(
+                    // Backdrop
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full()
+                        .bg(gpui::black())
+                        .opacity(0.6),
+                );
+                main = main.child(
+                    // Centered modal
+                    div()
+                        .absolute()
+                        .top_0()
+                        .left_0()
+                        .size_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(results.clone()),
+                );
+            }
         }
 
         main

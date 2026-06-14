@@ -2,8 +2,12 @@ use gpui::*;
 
 use crate::ui::theme::Theme;
 
-/// Displays the target text and the user's typed text with per-character
-/// coloring (correct = green, incorrect = red, pending = dim).
+/// Number of characters visible on each side of the cursor
+const VISIBLE_BEHIND: usize = 15;
+const VISIBLE_AHEAD: usize = 50;
+
+/// Displays the target text scrolling horizontally through a fixed cursor position.
+/// Typed characters scroll off to the left, upcoming characters approach from the right.
 pub struct TypingArea {
     /// Characters of the target text
     target: Vec<char>,
@@ -53,25 +57,46 @@ impl TypingArea {
     pub fn cursor(&self) -> usize {
         self.cursor
     }
+
+    fn display_char(ch: char) -> String {
+        if ch == ' ' { "\u{00B7}".to_string() } else { ch.to_string() }
+    }
 }
 
 impl Render for TypingArea {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
-        let mut text_container = div().flex().flex_wrap().gap_0().px_6().py_4();
+        let mut text_container = div().flex().gap_0().overflow_hidden();
 
-        for (i, &target_char) in self.target.iter().enumerate() {
-            let display_char = if target_char == ' ' { '\u{00B7}' } else { target_char };
+        // Calculate visible window
+        let window_start = self.cursor.saturating_sub(VISIBLE_BEHIND);
+        let window_end = (self.cursor + VISIBLE_AHEAD).min(self.target.len());
+
+        // Render characters in the visible window
+        for i in window_start..window_end {
+            let target_char = self.target[i];
+            let display = Self::display_char(target_char);
 
             if i < self.cursor {
-                // Already typed correctly — green with slight glow feel
+                // Already typed — fading out to the left
+                let distance_behind = self.cursor - i;
+                let opacity = if distance_behind <= 3 {
+                    0.7
+                } else if distance_behind <= 8 {
+                    0.4
+                } else {
+                    0.2
+                };
+                let mut color = Theme::green();
+                color.a = opacity as f32;
+
                 text_container = text_container.child(
                     div()
                         .text_xl()
-                        .text_color(Theme::green())
-                        .child(display_char.to_string()),
+                        .text_color(color)
+                        .child(display),
                 );
             } else if i == self.cursor {
-                // Current position — cyan cursor block
+                // Current position — cursor block
                 text_container = text_container.child(
                     div()
                         .text_xl()
@@ -79,18 +104,34 @@ impl Render for TypingArea {
                         .bg(Theme::cyan())
                         .rounded(px(2.0))
                         .px(px(2.0))
-                        .child(display_char.to_string()),
+                        .child(display),
                 );
             } else {
-                // Not yet reached — dim
+                // Upcoming — gradually brighter as they approach
+                let distance_ahead = i - self.cursor;
+                let color = if distance_ahead <= 5 {
+                    Theme::text()
+                } else if distance_ahead <= 15 {
+                    Theme::subtext0()
+                } else {
+                    Theme::overlay0()
+                };
+
                 text_container = text_container.child(
                     div()
                         .text_xl()
-                        .text_color(Theme::overlay0())
-                        .child(display_char.to_string()),
+                        .text_color(color)
+                        .child(display),
                 );
             }
         }
+
+        // Progress indicator
+        let progress = if self.target.is_empty() {
+            1.0
+        } else {
+            self.cursor as f32 / self.target.len() as f32
+        };
 
         div()
             .w_full()
@@ -99,6 +140,28 @@ impl Render for TypingArea {
             .border_1()
             .border_color(Theme::cyan_dim())
             .py_4()
-            .child(text_container)
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .px_6()
+                    .child(text_container),
+            )
+            .child(
+                // Thin progress bar at the bottom
+                div()
+                    .mx_6()
+                    .h(px(2.0))
+                    .bg(Theme::surface0())
+                    .rounded(px(1.0))
+                    .child(
+                        div()
+                            .h_full()
+                            .w(relative(progress))
+                            .bg(Theme::amber_dim())
+                            .rounded(px(1.0)),
+                    ),
+            )
     }
 }

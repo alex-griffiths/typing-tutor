@@ -1,7 +1,7 @@
 use gpui::*;
-use gpui_component::radio::{Radio, RadioGroup};
 
 use crate::storage::models::GoalFocus;
+use crate::ui::square_radio::square_radio_option;
 use crate::ui::theme::Theme;
 
 /// Settings view for configuring per-mode goal focus.
@@ -25,18 +25,37 @@ impl SettingsView {
     fn render_focus_row(
         &self,
         label: &str,
-        mode_id: SharedString,
+        mode_id: &str,
         current: GoalFocus,
         cx: &mut Context<Self>,
-        on_change: impl Fn(&mut Self, GoalFocus) + 'static,
+        on_accuracy: impl Fn(&mut Self, &mut Context<Self>) + 'static,
+        on_speed: impl Fn(&mut Self, &mut Context<Self>) + 'static,
     ) -> Div {
-        let selected = match current {
-            GoalFocus::Accuracy => Some(0),
-            GoalFocus::Speed => Some(1),
-        };
+        let is_accuracy = current == GoalFocus::Accuracy;
 
-        let accuracy_id: SharedString = format!("{mode_id}-accuracy").into();
-        let speed_id: SharedString = format!("{mode_id}-speed").into();
+        let accuracy_opt = square_radio_option(
+            SharedString::from(format!("{mode_id}-accuracy")),
+            "ACCURACY",
+            is_accuracy,
+        )
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _event, _window, cx| {
+                on_accuracy(this, cx);
+            }),
+        );
+
+        let speed_opt = square_radio_option(
+            SharedString::from(format!("{mode_id}-speed")),
+            "SPEED (WPM)",
+            !is_accuracy,
+        )
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _event, _window, cx| {
+                on_speed(this, cx);
+            }),
+        );
 
         div()
             .flex()
@@ -56,16 +75,12 @@ impl SettingsView {
                     .child(label.to_uppercase()),
             )
             .child(
-                RadioGroup::horizontal(mode_id)
-                    .selected_index(selected)
-                    .on_click(cx.listener(move |this, index: &usize, _window, cx| {
-                        let focus = if *index == 0 { GoalFocus::Accuracy } else { GoalFocus::Speed };
-                        on_change(this, focus);
-                        this.changed = true;
-                        cx.notify();
-                    }))
-                    .child(Radio::new(accuracy_id).label("ACCURACY"))
-                    .child(Radio::new(speed_id).label("SPEED (WPM)")),
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_4()
+                    .child(accuracy_opt)
+                    .child(speed_opt),
             )
     }
 }
@@ -99,24 +114,27 @@ impl Render for SettingsView {
             )
             .child(self.render_focus_row(
                 "Lesson",
-                "lesson-focus".into(),
+                "lesson-focus",
                 self.lesson_focus,
                 cx,
-                |this, f| this.lesson_focus = f,
+                |this, cx| { this.lesson_focus = GoalFocus::Accuracy; this.changed = true; cx.notify(); },
+                |this, cx| { this.lesson_focus = GoalFocus::Speed; this.changed = true; cx.notify(); },
             ))
             .child(self.render_focus_row(
                 "Drill",
-                "drill-focus".into(),
+                "drill-focus",
                 self.drill_focus,
                 cx,
-                |this, f| this.drill_focus = f,
+                |this, cx| { this.drill_focus = GoalFocus::Accuracy; this.changed = true; cx.notify(); },
+                |this, cx| { this.drill_focus = GoalFocus::Speed; this.changed = true; cx.notify(); },
             ))
             .child(self.render_focus_row(
                 "Free Typing",
-                "free-typing-focus".into(),
+                "free-typing-focus",
                 self.free_typing_focus,
                 cx,
-                |this, f| this.free_typing_focus = f,
+                |this, cx| { this.free_typing_focus = GoalFocus::Accuracy; this.changed = true; cx.notify(); },
+                |this, cx| { this.free_typing_focus = GoalFocus::Speed; this.changed = true; cx.notify(); },
             ))
             .child(
                 div()

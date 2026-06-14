@@ -1144,6 +1144,17 @@ impl Render for AppShell {
                     .child(self.keyboard_view.clone())
             );
 
+            // Version number (bottom-left)
+            main = main.child(
+                div()
+                    .absolute()
+                    .bottom(px(8.0))
+                    .left(px(12.0))
+                    .text_xs()
+                    .text_color(Theme::overlay0())
+                    .child(concat!("v", env!("CARGO_PKG_VERSION"))),
+            );
+
             // Session results floating modal
             if let Some(ref results) = self.session_results {
                 main = main.child(

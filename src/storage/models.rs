@@ -101,6 +101,14 @@ pub struct LessonProgress {
     pub last_updated: DateTime<Utc>,
 }
 
+/// Best performance stats for a lesson level
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LevelBest {
+    pub level: u32,
+    pub best_accuracy: f64,
+    pub best_wpm: f64,
+}
+
 /// Spaced repetition data for a single key (SM-2 variant)
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SpacedRepetitionEntry {

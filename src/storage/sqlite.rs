@@ -453,6 +453,30 @@ impl Storage for SqliteStore {
         }
     }
 
+    async fn get_best_stats_per_level(&self, user_id: &str) -> Result<Vec<LevelBest>> {
+        let rows = sqlx::query(
+            r#"
+            SELECT level, MAX(accuracy) as best_accuracy, MAX(wpm) as best_wpm
+            FROM sessions
+            WHERE user_id = ? AND mode = 'lesson' AND level IS NOT NULL
+            GROUP BY level
+            ORDER BY level
+            "#,
+        )
+        .bind(user_id)
+        .fetch_all(&self.pool)
+        .await?;
+
+        Ok(rows
+            .iter()
+            .map(|row| LevelBest {
+                level: row.get::<i32, _>("level") as u32,
+                best_accuracy: row.get("best_accuracy"),
+                best_wpm: row.get("best_wpm"),
+            })
+            .collect())
+    }
+
     async fn save_user_settings(&self, settings: &UserSettings) -> Result<()> {
         sqlx::query(
             r#"

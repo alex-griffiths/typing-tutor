@@ -41,6 +41,9 @@ pub trait Storage: Send + Sync {
     /// Update spaced repetition data for a key
     async fn update_sr_entry(&self, entry: &SpacedRepetitionEntry) -> Result<()>;
 
+    /// Get best accuracy and WPM per lesson level
+    async fn get_best_stats_per_level(&self, user_id: &str) -> Result<Vec<LevelBest>>;
+
     /// Get user settings
     async fn get_user_settings(&self, user_id: &str) -> Result<UserSettings>;
 

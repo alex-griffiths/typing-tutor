@@ -1,5 +1,7 @@
 use gpui::*;
 
+use std::collections::HashMap;
+
 use crate::engine::drill_generator::DrillGenerator;
 use crate::engine::key_mapper::KeyMapper;
 use crate::engine::lesson_plan;
@@ -52,6 +54,9 @@ pub struct AppShell {
     /// Running accuracy sum across sessions at this level
     level_accuracy_sum: f64,
 
+    /// Best accuracy/WPM per level (for level selector display)
+    level_bests: HashMap<u32, (f64, f64)>,
+
     /// Level summary overlay (shown on level advancement)
     level_summary: Option<Entity<LevelSummary>>,
 
@@ -91,6 +96,12 @@ impl AppShell {
         let progress = rt.block_on(store.get_lesson_progress(LOCAL_USER_ID))
             .ok()
             .flatten();
+        let level_bests: HashMap<u32, (f64, f64)> = rt
+            .block_on(store.get_best_stats_per_level(LOCAL_USER_ID))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|lb| (lb.level, (lb.best_accuracy, lb.best_wpm)))
+            .collect();
         let user_settings = rt.block_on(store.get_user_settings(LOCAL_USER_ID))
             .unwrap_or(UserSettings {
                 user_id: LOCAL_USER_ID.into(),
@@ -151,6 +162,7 @@ impl AppShell {
             current_level,
             sessions_at_level,
             level_accuracy_sum,
+            level_bests,
             level_summary: None,
             user_settings,
             store,
@@ -320,6 +332,13 @@ impl AppShell {
             })
             .collect();
         let _ = self.rt.block_on(self.store.update_key_stats(LOCAL_USER_ID, &key_stats));
+
+        // Update best stats for this level
+        if self.mode == AppMode::Lesson {
+            let entry = self.level_bests.entry(self.current_level).or_insert((0.0, 0.0));
+            if accuracy > entry.0 { entry.0 = accuracy; }
+            if wpm > entry.1 { entry.1 = wpm; }
+        }
 
         // Check for level advancement in Lesson mode
         let mut advanced = false;
@@ -512,6 +531,53 @@ impl AppShell {
         cx.notify();
     }
 
+    fn switch_level(&mut self, level: u32, cx: &mut Context<Self>) {
+        self.current_level = level;
+        self.sessions_at_level = 0;
+        self.level_accuracy_sum = 0.0;
+        self.drill_generator.set_level(level);
+
+        let text = Self::generate_lesson_text(level);
+        self.typing_engine = TypingEngine::new(&text, SessionMode::Lesson);
+        self.streak = 0;
+        self.session_started_at = chrono::Utc::now();
+
+        self.typing_area.update(cx, |area, cx| {
+            area.reset(&text);
+            cx.notify();
+        });
+
+        self.keyboard_view.update(cx, |kv, cx| {
+            kv.clear_feedback();
+            if let Some(ch) = text.chars().next() {
+                kv.highlight_for_char(ch);
+            }
+            cx.notify();
+        });
+
+        self.metrics_panel.update(cx, |mp, cx| {
+            mp.update(0.0, 0.0, 0, 0.0, 0);
+            mp.set_level(level, &lesson_plan::level_description(level));
+            mp.set_sessions_at_level(0);
+            cx.notify();
+        });
+
+        // Persist the level change
+        let now = chrono::Utc::now();
+        let progress = LessonProgress {
+            user_id: LOCAL_USER_ID.into(),
+            current_level: level,
+            unlocked_chars: lesson_plan::chars_at_level(level),
+            sessions_at_level: 0,
+            accuracy_threshold_met: false,
+            accuracy_sum: 0.0,
+            last_updated: now,
+        };
+        let _ = self.rt.block_on(self.store.save_lesson_progress(&progress));
+
+        cx.notify();
+    }
+
     fn mode_description(&self) -> &'static str {
         match self.mode {
             AppMode::Lesson => "Guided lessons that introduce Colemak-DH keys progressively. \
@@ -522,6 +588,92 @@ impl AppShell {
                 Type at your own pace with no level restrictions.",
             AppMode::Settings => "",
         }
+    }
+
+    fn render_level_selector(&self, cx: &mut Context<Self>) -> Div {
+        let mut container = div()
+            .flex()
+            .flex_wrap()
+            .gap_1()
+            .px_4()
+            .py_2();
+
+        for level in 0..=lesson_plan::MAX_LEVEL {
+            let is_current = self.current_level == level;
+            let best = self.level_bests.get(&level);
+            let has_stats = best.is_some();
+            let new_chars = lesson_plan::new_chars_at_level(level);
+
+            let label = if new_chars.is_empty() {
+                format!("{level}")
+            } else {
+                let chars: String = new_chars.iter().collect();
+                format!("{level}: {chars}")
+            };
+
+            let mut btn = div()
+                .id(SharedString::from(format!("level-{level}")))
+                .flex()
+                .flex_col()
+                .items_center()
+                .min_w(px(60.0))
+                .px_2()
+                .py_1()
+                .rounded(px(2.0))
+                .border_1()
+                .cursor_pointer();
+
+            if is_current {
+                btn = btn
+                    .bg(Theme::glow_cyan())
+                    .border_color(Theme::amber())
+                    .child(div().text_xs().text_color(Theme::amber()).child(label));
+            } else if has_stats {
+                btn = btn
+                    .bg(Theme::surface0())
+                    .border_color(Theme::surface1())
+                    .hover(|s| s.border_color(Theme::amber_dim()))
+                    .child(div().text_xs().text_color(Theme::text()).child(label));
+            } else {
+                // Incomplete: visually dimmed
+                btn = btn
+                    .bg(Theme::crust())
+                    .border_color(Theme::surface0())
+                    .hover(|s| s.border_color(Theme::amber_dim()))
+                    .child(div().text_xs().text_color(Theme::overlay0()).child(label));
+            }
+
+            // Always show stats row
+            if let Some(&(acc, wpm)) = best {
+                let acc_color = if acc >= 0.95 { Theme::green() } else { Theme::subtext0() };
+                btn = btn.child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(div().text_xs().text_color(acc_color).child(format!("{:.0}%", acc * 100.0)))
+                        .child(div().text_xs().text_color(Theme::subtext0()).child(format!("{:.0}wpm", wpm)))
+                );
+            } else {
+                btn = btn.child(
+                    div()
+                        .text_xs()
+                        .text_color(Theme::overlay0())
+                        .child("—")
+                );
+            }
+
+            btn = btn.on_mouse_down(MouseButton::Left, {
+                cx.listener(move |this, _event, _window, cx| {
+                    if this.mode == AppMode::Lesson {
+                        this.switch_level(level, cx);
+                    }
+                })
+            });
+
+            container = container.child(btn);
+        }
+
+        container
     }
 
     fn switch_physical_layout(&mut self, kind: PhysicalLayoutKind, cx: &mut Context<Self>) {
@@ -869,23 +1021,27 @@ impl Render for AppShell {
                     .child(self.settings_view.clone())
             );
         } else {
-            // Metrics + mode description
-            main = main.child(
-                div()
-                    .px_4()
-                    .pt_3()
-                    .flex()
-                    .flex_col()
-                    .gap_2()
-                    .child(self.metrics_panel.clone())
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(Theme::overlay0())
-                            .px_1()
-                            .child(self.mode_description())
-                    )
-            );
+            // Metrics + mode description + level selector
+            let mut top_section = div()
+                .px_4()
+                .pt_3()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .child(self.metrics_panel.clone())
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(Theme::overlay0())
+                        .px_1()
+                        .child(self.mode_description())
+                );
+
+            if self.mode == AppMode::Lesson {
+                top_section = top_section.child(self.render_level_selector(cx));
+            }
+
+            main = main.child(top_section);
 
             // Content area: typing area + optional level summary overlay
             let mut content = div()

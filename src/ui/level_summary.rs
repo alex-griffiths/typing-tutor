@@ -79,7 +79,7 @@ impl Render for LevelSummary {
     fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
         let mut container = div()
             .w_full()
-            .max_w(px(700.0))
+            .max_w(px(900.0))
             .flex()
             .flex_col()
             .gap_4()
@@ -137,7 +137,7 @@ impl Render for LevelSummary {
                     )),
             );
 
-        // Charts (only if we have data points)
+        // Overlaid accuracy + WPM chart
         if self.data_points.len() >= 2 {
             let accuracy_chart = LineChart::new(self.data_points.clone())
                 .x(|d: &SessionPoint| d.label.clone())
@@ -149,59 +149,61 @@ impl Render for LevelSummary {
             let wpm_chart = LineChart::new(self.data_points.clone())
                 .x(|d: &SessionPoint| d.label.clone())
                 .y(|d: &SessionPoint| d.wpm)
-                .stroke(Theme::cyan())
+                .stroke(Theme::amber())
                 .dot()
-                .grid(true);
+                .grid(false)
+                .x_axis(false);
 
             container = container.child(
                 div()
+                    .w_full()
                     .flex()
-                    .gap_4()
+                    .flex_col()
+                    .gap_2()
+                    // Legend
                     .child(
                         div()
-                            .flex_1()
                             .flex()
-                            .flex_col()
-                            .gap_2()
+                            .justify_center()
+                            .gap_6()
                             .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(Theme::overlay0())
-                                    .text_center()
-                                    .child("ACCURACY (%)"),
+                                div().flex().items_center().gap_2()
+                                    .child(div().size(px(10.0)).rounded(px(2.0)).bg(Theme::green()))
+                                    .child(div().text_xs().text_color(Theme::overlay0()).child("ACCURACY (%)")),
                             )
                             .child(
-                                div()
-                                    .h(px(180.0))
-                                    .p_2()
-                                    .bg(Theme::base())
-                                    .rounded(px(4.0))
-                                    .border_1()
-                                    .border_color(Theme::surface0())
-                                    .child(accuracy_chart),
+                                div().flex().items_center().gap_2()
+                                    .child(div().size(px(10.0)).rounded(px(2.0)).bg(Theme::amber()))
+                                    .child(div().text_xs().text_color(Theme::overlay0()).child("WPM")),
                             ),
                     )
+                    // Chart area: two charts stacked absolutely
                     .child(
                         div()
-                            .flex_1()
-                            .flex()
-                            .flex_col()
-                            .gap_2()
+                            .w_full()
+                            .h(px(180.0))
+                            .p_2()
+                            .bg(Theme::base())
+                            .rounded(px(4.0))
+                            .border_1()
+                            .border_color(Theme::surface0())
+                            .relative()
                             .child(
                                 div()
-                                    .text_xs()
-                                    .text_color(Theme::overlay0())
-                                    .text_center()
-                                    .child("WPM"),
+                                    .absolute()
+                                    .top_0()
+                                    .left_0()
+                                    .size_full()
+                                    .p_2()
+                                    .child(accuracy_chart),
                             )
                             .child(
                                 div()
-                                    .h(px(180.0))
+                                    .absolute()
+                                    .top_0()
+                                    .left_0()
+                                    .size_full()
                                     .p_2()
-                                    .bg(Theme::base())
-                                    .rounded(px(4.0))
-                                    .border_1()
-                                    .border_color(Theme::surface0())
                                     .child(wpm_chart),
                             ),
                     ),

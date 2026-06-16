@@ -21,6 +21,8 @@ pub struct UserSettings {
     pub lesson_focus: GoalFocus,
     pub drill_focus: GoalFocus,
     pub free_typing_focus: GoalFocus,
+    /// When true, errors don't block cursor advancement
+    pub flow_mode: bool,
 }
 
 /// A completed typing session

@@ -2,6 +2,7 @@ pub mod app;
 pub mod keyboard_view;
 pub mod level_summary;
 pub mod metrics_panel;
+pub mod reflex_view;
 pub mod session_results;
 pub mod settings_view;
 pub mod square_radio;

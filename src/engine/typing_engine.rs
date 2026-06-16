@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use chrono::Utc;
 
 use crate::storage::models::{KeyEvent, SessionMode};
@@ -19,6 +21,10 @@ pub struct TypingEngine {
     mode: SessionMode,
     /// Whether the session is complete
     finished: bool,
+    /// Flow mode: errors advance cursor instead of blocking
+    flow_mode: bool,
+    /// Positions that had errors in flow mode (for detecting corrections)
+    flow_error_positions: HashSet<usize>,
 }
 
 /// Result of processing a keystroke
@@ -34,6 +40,10 @@ pub enum KeystrokeResult {
     AlreadyFinished,
     /// Keystroke was silently ignored (e.g. leading space)
     Ignored,
+    /// Flow mode: wrong key pressed but cursor advanced
+    IncorrectAdvanced,
+    /// Flow mode: previously errored position now typed correctly
+    Corrected,
 }
 
 impl TypingEngine {
@@ -46,7 +56,19 @@ impl TypingEngine {
             last_keystroke_ms: None,
             mode,
             finished: false,
+            flow_mode: false,
+            flow_error_positions: HashSet::new(),
         }
+    }
+
+    /// Enable or disable flow mode.
+    pub fn set_flow_mode(&mut self, enabled: bool) {
+        self.flow_mode = enabled;
+    }
+
+    /// Whether flow mode is enabled.
+    pub fn flow_mode(&self) -> bool {
+        self.flow_mode
     }
 
     /// Process a keystroke. Returns the result of the keystroke.
@@ -92,12 +114,24 @@ impl TypingEngine {
         });
 
         if correct {
+            let was_corrected = self.flow_mode && self.flow_error_positions.contains(&self.cursor);
             self.cursor += 1;
             if self.cursor >= self.target.len() {
                 self.finished = true;
                 return KeystrokeResult::Finished;
             }
-            KeystrokeResult::Correct
+            if was_corrected {
+                KeystrokeResult::Corrected
+            } else {
+                KeystrokeResult::Correct
+            }
+        } else if self.flow_mode {
+            self.flow_error_positions.insert(self.cursor);
+            self.cursor += 1;
+            if self.cursor >= self.target.len() {
+                self.finished = true;
+            }
+            KeystrokeResult::IncorrectAdvanced
         } else {
             KeystrokeResult::Incorrect
         }
@@ -165,6 +199,18 @@ impl TypingEngine {
         self.events.iter().filter(|e| !e.correct).count()
     }
 
+    /// Move cursor back one position (flow mode only).
+    /// Returns true if the cursor was moved.
+    pub fn process_backspace(&mut self) -> bool {
+        if self.flow_mode && self.cursor > 0 {
+            self.cursor -= 1;
+            self.finished = false;
+            true
+        } else {
+            false
+        }
+    }
+
     /// Reset the engine with new target text.
     pub fn reset(&mut self, target: &str) {
         self.target = target.chars().collect();
@@ -172,6 +218,7 @@ impl TypingEngine {
         self.events.clear();
         self.last_keystroke_ms = None;
         self.finished = false;
+        self.flow_error_positions.clear();
     }
 }
 
@@ -322,5 +369,84 @@ mod tests {
 
         assert_eq!(engine.error_count(), 3);
         assert!(engine.is_finished());
+    }
+
+    #[test]
+    fn test_flow_mode_advances_on_error() {
+        let mut engine = TypingEngine::new("abc", SessionMode::Lesson);
+        engine.set_flow_mode(true);
+
+        assert_eq!(engine.process_key('x'), KeystrokeResult::IncorrectAdvanced);
+        assert_eq!(engine.cursor(), 1); // cursor advanced despite error
+        assert_eq!(engine.error_count(), 1);
+
+        assert_eq!(engine.process_key('b'), KeystrokeResult::Correct);
+        assert_eq!(engine.cursor(), 2);
+    }
+
+    #[test]
+    fn test_flow_mode_backspace() {
+        let mut engine = TypingEngine::new("abc", SessionMode::Lesson);
+        engine.set_flow_mode(true);
+
+        // Type wrong char at position 0
+        assert_eq!(engine.process_key('x'), KeystrokeResult::IncorrectAdvanced);
+        assert_eq!(engine.cursor(), 1);
+
+        // Backspace to position 0
+        assert!(engine.process_backspace());
+        assert_eq!(engine.cursor(), 0);
+
+        // Retype correctly — should be Corrected
+        assert_eq!(engine.process_key('a'), KeystrokeResult::Corrected);
+        assert_eq!(engine.cursor(), 1);
+    }
+
+    #[test]
+    fn test_flow_mode_backspace_at_start() {
+        let mut engine = TypingEngine::new("abc", SessionMode::Lesson);
+        engine.set_flow_mode(true);
+
+        // Can't backspace at position 0
+        assert!(!engine.process_backspace());
+        assert_eq!(engine.cursor(), 0);
+    }
+
+    #[test]
+    fn test_flow_mode_finish_on_error() {
+        let mut engine = TypingEngine::new("ab", SessionMode::Lesson);
+        engine.set_flow_mode(true);
+
+        assert_eq!(engine.process_key('a'), KeystrokeResult::Correct);
+        assert_eq!(engine.process_key('x'), KeystrokeResult::IncorrectAdvanced);
+        assert!(engine.is_finished());
+    }
+
+    #[test]
+    fn test_flow_mode_no_off_by_one() {
+        let mut engine = TypingEngine::new("hello", SessionMode::Lesson);
+        engine.set_flow_mode(true);
+
+        // Type h correctly
+        assert_eq!(engine.process_key('h'), KeystrokeResult::Correct);
+        // Type wrong char at position 1 (expected 'e')
+        assert_eq!(engine.process_key('x'), KeystrokeResult::IncorrectAdvanced);
+        // Cursor is at 2, expected 'l'
+        assert_eq!(engine.expected_char(), Some('l'));
+        assert_eq!(engine.process_key('l'), KeystrokeResult::Correct);
+        assert_eq!(engine.expected_char(), Some('l')); // second l
+        assert_eq!(engine.process_key('l'), KeystrokeResult::Correct);
+        assert_eq!(engine.expected_char(), Some('o'));
+        assert_eq!(engine.process_key('o'), KeystrokeResult::Finished);
+        assert!(engine.is_finished());
+        assert_eq!(engine.error_count(), 1);
+    }
+
+    #[test]
+    fn test_backspace_disabled_without_flow_mode() {
+        let mut engine = TypingEngine::new("abc", SessionMode::Lesson);
+        engine.process_key('a');
+        assert!(!engine.process_backspace());
+        assert_eq!(engine.cursor(), 1);
     }
 }

@@ -1,11 +1,14 @@
 use gpui::*;
 
+use rand::Rng;
 use std::collections::HashMap;
+use std::time::{Duration, Instant};
 
 use crate::engine::drill_generator::DrillGenerator;
 use crate::engine::key_mapper::KeyMapper;
 use crate::engine::lesson_plan;
 use crate::engine::metrics;
+use crate::engine::reflex_engine::ReflexEngine;
 use crate::engine::typing_engine::{KeystrokeResult, TypingEngine};
 use crate::layout::*;
 use crate::storage::models::*;
@@ -14,6 +17,7 @@ use crate::storage::Storage;
 use crate::ui::keyboard_view::KeyboardView;
 use crate::ui::level_summary::LevelSummary;
 use crate::ui::metrics_panel::MetricsPanel;
+use crate::ui::reflex_view::{ReflexState, ReflexView};
 use crate::ui::session_results::SessionResults;
 use crate::ui::settings_view::SettingsView;
 use crate::ui::theme::Theme;
@@ -25,6 +29,7 @@ pub enum AppMode {
     Lesson,
     Drill,
     FreeTyping,
+    Reflex,
     Settings,
 }
 
@@ -67,6 +72,12 @@ pub struct AppShell {
 
     /// User settings (goal focus per mode)
     user_settings: UserSettings,
+
+    /// Reflex mode
+    reflex_engine: ReflexEngine,
+    reflex_view: Entity<ReflexView>,
+    reflex_timer: Option<Task<()>>,
+    reflex_shown_at: Option<Instant>,
 
     /// Persistent storage
     store: SqliteStore,
@@ -119,6 +130,7 @@ impl AppShell {
                 lesson_focus: GoalFocus::Accuracy,
                 drill_focus: GoalFocus::Accuracy,
                 free_typing_focus: GoalFocus::Speed,
+                flow_mode: false,
             });
 
         let (current_level, sessions_at_level, level_accuracy_sum) = match progress {
@@ -127,7 +139,8 @@ impl AppShell {
         };
 
         let initial_text = Self::generate_lesson_text(current_level);
-        let typing_engine = TypingEngine::new(&initial_text, SessionMode::Lesson);
+        let mut typing_engine = TypingEngine::new(&initial_text, SessionMode::Lesson);
+        typing_engine.set_flow_mode(user_settings.flow_mode);
 
         let keyboard_view = cx.new(|_cx| {
             let mut kv = KeyboardView::new(physical_layout, logical_layout);
@@ -137,7 +150,12 @@ impl AppShell {
             kv
         });
 
-        let typing_area = cx.new(|_cx| TypingArea::new(&initial_text));
+        let flow_mode = user_settings.flow_mode;
+        let typing_area = cx.new(|_cx| {
+            let mut ta = TypingArea::new(&initial_text);
+            ta.set_flow_mode(flow_mode);
+            ta
+        });
 
         let goal_focus = user_settings.lesson_focus;
         let best_for_level = level_bests.get(&current_level).copied();
@@ -157,6 +175,7 @@ impl AppShell {
                 user_settings.lesson_focus,
                 user_settings.drill_focus,
                 user_settings.free_typing_focus,
+                user_settings.flow_mode,
             )
         });
 
@@ -182,6 +201,10 @@ impl AppShell {
             session_results: None,
             level_summary: None,
             user_settings,
+            reflex_engine: ReflexEngine::new(current_level),
+            reflex_view: cx.new(|_cx| ReflexView::new()),
+            reflex_timer: None,
+            reflex_shown_at: None,
             store,
             rt,
             session_started_at: chrono::Utc::now(),
@@ -193,7 +216,7 @@ impl AppShell {
             AppMode::Lesson => self.user_settings.lesson_focus,
             AppMode::Drill => self.user_settings.drill_focus,
             AppMode::FreeTyping => self.user_settings.free_typing_focus,
-            AppMode::Settings => GoalFocus::Accuracy,
+            AppMode::Reflex | AppMode::Settings => GoalFocus::Accuracy,
         }
     }
 
@@ -255,11 +278,16 @@ impl AppShell {
         let result = self.typing_engine.process_key(translated);
 
         match result {
-            KeystrokeResult::Correct | KeystrokeResult::Finished => {
+            KeystrokeResult::Correct | KeystrokeResult::Corrected | KeystrokeResult::Finished => {
                 self.streak += 1;
 
+                let is_corrected = result == KeystrokeResult::Corrected;
                 self.typing_area.update(cx, |area, cx| {
-                    area.mark_correct();
+                    if is_corrected {
+                        area.mark_corrected();
+                    } else {
+                        area.mark_correct();
+                    }
                     cx.notify();
                 });
 
@@ -280,6 +308,35 @@ impl AppShell {
                 });
 
                 if result == KeystrokeResult::Finished {
+                    self.on_session_complete(cx);
+                }
+            }
+            KeystrokeResult::IncorrectAdvanced => {
+                // Flow mode: cursor advances on error
+                self.streak = 0;
+
+                self.typing_area.update(cx, |area, cx| {
+                    area.mark_flow_incorrect();
+                    cx.notify();
+                });
+
+                let incorrect_key = {
+                    let layout = colemak_dh_layout();
+                    layout.key_for_char(translated).map(|(id, _)| id)
+                };
+                let next_char = self.typing_engine.expected_char();
+
+                self.keyboard_view.update(cx, |kv, cx| {
+                    if let Some(key_id) = incorrect_key {
+                        kv.set_incorrect_keys(vec![key_id]);
+                    }
+                    if let Some(ch) = next_char {
+                        kv.highlight_for_char(ch);
+                    }
+                    cx.notify();
+                });
+
+                if self.typing_engine.is_finished() {
                     self.on_session_complete(cx);
                 }
             }
@@ -471,7 +528,7 @@ impl AppShell {
                 }
                 text
             }
-            AppMode::Settings => return,
+            AppMode::Settings | AppMode::Reflex => return,
         };
 
         self.typing_engine.reset(&next_text);
@@ -505,7 +562,237 @@ impl AppShell {
             }
             cx.notify();
         });
+
+        cx.notify();
     }
+
+    /// Quick restart: save partial session stats, generate new text, no results overlay.
+    fn quick_restart(&mut self, cx: &mut Context<Self>) {
+        let events = self.typing_engine.events();
+
+        // Only save if we've typed at least a few characters
+        if events.len() >= 5 {
+            let now = chrono::Utc::now();
+            let accuracy = metrics::calculate_accuracy(events);
+            let wpm = metrics::calculate_wpm(events);
+
+            let current_level_for_session = if self.mode == AppMode::Lesson {
+                Some(self.current_level)
+            } else {
+                None
+            };
+
+            let session = TypingSession {
+                id: uuid::Uuid::new_v4().to_string(),
+                user_id: LOCAL_USER_ID.into(),
+                mode: match self.mode {
+                    AppMode::Lesson => SessionMode::Lesson,
+                    AppMode::Drill => SessionMode::Drill,
+                    _ => SessionMode::FreeTyping,
+                },
+                level: current_level_for_session,
+                started_at: self.session_started_at,
+                ended_at: now,
+                target_text: self.typing_engine.target_text(),
+                typed_text: self.typing_engine.typed_text(),
+                wpm,
+                accuracy,
+                key_events: events.to_vec(),
+            };
+            let _ = self.rt.block_on(self.store.save_session(&session));
+
+            // Update per-key stats
+            let per_key = metrics::per_key_stats(events);
+            let key_stats: Vec<KeyStat> = per_key
+                .iter()
+                .map(|(ch, m)| KeyStat {
+                    user_id: LOCAL_USER_ID.into(),
+                    character: *ch,
+                    total_presses: m.total as u64,
+                    correct_presses: m.correct as u64,
+                    average_time_ms: m.avg_time_ms,
+                    last_updated: now,
+                })
+                .collect();
+            let _ = self.rt.block_on(self.store.update_key_stats(LOCAL_USER_ID, &key_stats));
+
+            // Update level stats
+            if self.mode == AppMode::Lesson {
+                let entry = self.level_bests.entry(self.current_level).or_insert((0.0, 0.0));
+                if accuracy > entry.0 { entry.0 = accuracy; }
+                if wpm > entry.1 { entry.1 = wpm; }
+
+                if let Ok(avgs) = self.rt.block_on(self.store.get_average_stats_per_level(LOCAL_USER_ID)) {
+                    self.level_averages = avgs.into_iter().map(|la| (la.level, (la.avg_accuracy, la.avg_wpm))).collect();
+                }
+            }
+        }
+
+        // Generate new text and reset
+        let next_text = match self.mode {
+            AppMode::Lesson => Self::generate_lesson_text(self.current_level),
+            AppMode::Drill => {
+                let per_key = metrics::per_key_stats(self.typing_engine.events());
+                self.drill_generator.update_difficulties(&per_key, 150.0);
+                self.drill_generator.generate(60)
+            }
+            AppMode::FreeTyping => {
+                use rand::seq::SliceRandom;
+                let mut rng = rand::thread_rng();
+                let words = crate::engine::word_lists::COMMON_WORDS;
+                let mut text = String::new();
+                while text.len() < 100 {
+                    if !text.is_empty() { text.push(' '); }
+                    text.push_str(words.choose(&mut rng).unwrap());
+                }
+                text
+            }
+            AppMode::Settings | AppMode::Reflex => return,
+        };
+
+        self.typing_engine.reset(&next_text);
+        self.streak = 0;
+        self.session_started_at = chrono::Utc::now();
+        self.session_results = None;
+
+        self.typing_area.update(cx, |area, cx| {
+            area.reset(&next_text);
+            cx.notify();
+        });
+
+        self.keyboard_view.update(cx, |kv, cx| {
+            kv.clear_feedback();
+            if let Some(ch) = next_text.chars().next() {
+                kv.highlight_for_char(ch);
+            }
+            cx.notify();
+        });
+
+        let current_level = self.current_level;
+        let best_for_level = self.level_bests.get(&current_level).copied();
+        self.metrics_panel.update(cx, |mp, cx| {
+            mp.update(0.0, 0.0, 0, 0.0, 0);
+            mp.set_level(current_level, &lesson_plan::level_description(current_level));
+            if let Some((acc, wpm)) = best_for_level {
+                mp.set_best_stats(Some(acc), Some(wpm));
+            } else {
+                mp.set_best_stats(None, None);
+            }
+            cx.notify();
+        });
+
+        cx.notify();
+    }
+
+    // ── Reflex mode ──────────────────────────────────────────────
+
+    fn start_reflex_round(&mut self, cx: &mut Context<Self>) {
+        self.keyboard_view.update(cx, |kv, cx| {
+            kv.clear_feedback();
+            kv.set_highlighted_keys(vec![]);
+            cx.notify();
+        });
+
+        self.reflex_view.update(cx, |view, cx| {
+            view.state = ReflexState::Countdown;
+            cx.notify();
+        });
+
+        let delay_ms = rand::thread_rng().gen_range(1000u64..=2000);
+        let ch = self.reflex_engine.pick_character();
+
+        self.reflex_timer = Some(cx.spawn(async move |this, cx| {
+            smol::Timer::after(Duration::from_millis(delay_ms)).await;
+            let _ = this.update(cx, |this, cx| {
+                this.reveal_reflex_char(ch, cx);
+            });
+        }));
+    }
+
+    fn reveal_reflex_char(&mut self, ch: char, cx: &mut Context<Self>) {
+        if self.mode != AppMode::Reflex {
+            return;
+        }
+        self.reflex_shown_at = Some(Instant::now());
+        self.reflex_view.update(cx, |view, cx| {
+            view.state = ReflexState::Showing(ch);
+            cx.notify();
+        });
+        // Don't highlight keyboard — user must find the key themselves
+        cx.notify();
+    }
+
+    fn handle_reflex_key(&mut self, typed_char: char, cx: &mut Context<Self>) {
+        // In Idle state, any key starts the first round
+        let is_idle = self.reflex_view.read(cx).state.is_idle();
+        if is_idle {
+            self.start_reflex_round(cx);
+            return;
+        }
+
+        // Only process during Showing state
+        let expected = self.reflex_view.read(cx).state.showing_char();
+        let Some(expected) = expected else { return };
+        let Some(shown_at) = self.reflex_shown_at.take() else { return };
+
+        let reaction_ms = shown_at.elapsed().as_millis() as u64;
+        let translated = self.key_mapper.translate(typed_char);
+        let correct = translated == expected;
+
+        // Update engine stats (may silently advance level)
+        self.reflex_engine.record_attempt(correct, reaction_ms);
+
+        // Update view
+        self.reflex_view.update(cx, |view, cx| {
+            view.state = ReflexState::Feedback {
+                correct,
+                expected,
+                reaction_ms,
+            };
+            view.total_attempts = self.reflex_engine.total_attempts();
+            view.accuracy = self.reflex_engine.accuracy();
+            view.avg_reaction_ms = self.reflex_engine.avg_reaction_ms();
+            view.streak = self.reflex_engine.streak();
+            cx.notify();
+        });
+
+        // Update keyboard feedback
+        let layout = colemak_dh_layout();
+        if correct {
+            if let Some((id, _)) = layout.key_for_char(expected) {
+                self.keyboard_view.update(cx, |kv, cx| {
+                    kv.set_correct_keys(vec![id]);
+                    kv.highlight_for_char(expected);
+                    cx.notify();
+                });
+            }
+        } else {
+            let correct_key = layout.key_for_char(expected).map(|(id, _)| id);
+            let wrong_key = layout.key_for_char(translated).map(|(id, _)| id);
+            self.keyboard_view.update(cx, |kv, cx| {
+                if let Some(id) = wrong_key {
+                    kv.set_incorrect_keys(vec![id]);
+                }
+                if let Some(id) = correct_key {
+                    kv.set_correct_keys(vec![id]);
+                    kv.highlight_for_char(expected);
+                }
+                cx.notify();
+            });
+        }
+
+        // Start timer for next round
+        self.reflex_timer = Some(cx.spawn(async move |this, cx| {
+            smol::Timer::after(Duration::from_millis(600)).await;
+            let _ = this.update(cx, |this, cx| {
+                this.start_reflex_round(cx);
+            });
+        }));
+
+        cx.notify();
+    }
+
+    // ── Mode switching ─────────────────────────────────────────
 
     fn switch_mode(&mut self, mode: AppMode, cx: &mut Context<Self>) {
         if mode == AppMode::Settings {
@@ -515,9 +802,31 @@ impl AppShell {
             return;
         }
 
+        // Cancel any pending reflex timer when leaving reflex mode
+        self.reflex_timer = None;
+
         self.mode = mode;
         self.level_summary = None;
         self.session_results = None;
+
+        if mode == AppMode::Reflex {
+            // Reset reflex view to idle
+            self.reflex_view.update(cx, |view, cx| {
+                view.state = ReflexState::Idle;
+                view.total_attempts = self.reflex_engine.total_attempts();
+                view.accuracy = self.reflex_engine.accuracy();
+                view.avg_reaction_ms = self.reflex_engine.avg_reaction_ms();
+                view.streak = self.reflex_engine.streak();
+                cx.notify();
+            });
+            self.keyboard_view.update(cx, |kv, cx| {
+                kv.clear_feedback();
+                kv.set_highlighted_keys(vec![]);
+                cx.notify();
+            });
+            cx.notify();
+            return;
+        }
 
         let session_mode = match mode {
             AppMode::Lesson => SessionMode::Lesson,
@@ -542,15 +851,19 @@ impl AppShell {
                 }
                 text
             }
-            AppMode::Settings => return,
+            AppMode::Settings | AppMode::Reflex => return,
         };
 
-        self.typing_engine = TypingEngine::new(&text, session_mode);
+        let mut engine = TypingEngine::new(&text, session_mode);
+        engine.set_flow_mode(self.user_settings.flow_mode);
+        self.typing_engine = engine;
         self.streak = 0;
         self.session_started_at = chrono::Utc::now();
 
+        let flow_mode = self.user_settings.flow_mode;
         self.typing_area.update(cx, |area, cx| {
             area.reset(&text);
+            area.set_flow_mode(flow_mode);
             cx.notify();
         });
 
@@ -583,9 +896,18 @@ impl AppShell {
                 self.user_settings.lesson_focus = view.lesson_focus;
                 self.user_settings.drill_focus = view.drill_focus;
                 self.user_settings.free_typing_focus = view.free_typing_focus;
+                self.user_settings.flow_mode = view.flow_mode;
                 let _ = self.rt.block_on(self.store.save_user_settings(&self.user_settings));
                 view.changed = false;
             }
+        });
+
+        // Apply flow mode to engine and typing area
+        let flow_mode = self.user_settings.flow_mode;
+        self.typing_engine.set_flow_mode(flow_mode);
+        self.typing_area.update(cx, |area, cx| {
+            area.set_flow_mode(flow_mode);
+            cx.notify();
         });
 
         // Update metrics panel with new goal focus
@@ -607,12 +929,16 @@ impl AppShell {
         self.drill_generator.set_level(level);
 
         let text = Self::generate_lesson_text(level);
-        self.typing_engine = TypingEngine::new(&text, SessionMode::Lesson);
+        let mut engine = TypingEngine::new(&text, SessionMode::Lesson);
+        engine.set_flow_mode(self.user_settings.flow_mode);
+        self.typing_engine = engine;
         self.streak = 0;
         self.session_started_at = chrono::Utc::now();
 
+        let flow_mode = self.user_settings.flow_mode;
         self.typing_area.update(cx, |area, cx| {
             area.reset(&text);
+            area.set_flow_mode(flow_mode);
             cx.notify();
         });
 
@@ -661,6 +987,8 @@ impl AppShell {
                 The more you struggle with a key, the more it appears.",
             AppMode::FreeTyping => "Open practice with common English words. \
                 Type at your own pace with no level restrictions.",
+            AppMode::Reflex => "React to randomly appearing characters and find the correct key. \
+                New characters are introduced as your accuracy and speed improve.",
             AppMode::Settings => "",
         }
     }
@@ -981,6 +1309,7 @@ impl Render for AppShell {
                     .child(self.render_mode_button("LESSON [F1]", AppMode::Lesson, cx))
                     .child(self.render_mode_button("DRILL [F2]", AppMode::Drill, cx))
                     .child(self.render_mode_button("FREE TYPE [F3]", AppMode::FreeTyping, cx))
+                    .child(self.render_mode_button("REFLEX [F6]", AppMode::Reflex, cx))
             )
             .child(
                 div()
@@ -1061,14 +1390,40 @@ impl Render for AppShell {
                         this.switch_physical_layout(next, cx);
                         return;
                     }
+                    key if key == "f6" => { this.switch_mode(AppMode::Reflex, cx); return; }
+                    key if key == "backspace" => {
+                        if this.mode != AppMode::Settings && this.typing_engine.flow_mode() {
+                            if this.typing_engine.process_backspace() {
+                                this.typing_area.update(cx, |area, cx| {
+                                    area.backspace();
+                                    cx.notify();
+                                });
+                                if let Some(ch) = this.typing_engine.expected_char() {
+                                    this.keyboard_view.update(cx, |kv, cx| {
+                                        kv.clear_feedback();
+                                        kv.highlight_for_char(ch);
+                                        cx.notify();
+                                    });
+                                }
+                                cx.notify();
+                            }
+                        }
+                        return;
+                    }
                     key if key == "escape" && this.mode == AppMode::Settings => {
                         this.close_settings(cx);
+                        return;
+                    }
+                    key if key == "enter" && event.keystroke.modifiers.control => {
+                        if this.mode != AppMode::Settings {
+                            this.quick_restart(cx);
+                        }
                         return;
                     }
                     _ => {}
                 }
 
-                // Handle typing input (not in settings mode)
+                // Handle typing input
                 if this.mode != AppMode::Settings {
                     if let Some(key_char) = &event.keystroke.key_char {
                         if let Some(ch) = key_char.chars().next() {
@@ -1076,7 +1431,11 @@ impl Render for AppShell {
                                 && !event.keystroke.modifiers.control
                                 && !event.keystroke.modifiers.alt
                             {
-                                this.handle_keystroke(ch, cx);
+                                if this.mode == AppMode::Reflex {
+                                    this.handle_reflex_key(ch, cx);
+                                } else {
+                                    this.handle_keystroke(ch, cx);
+                                }
                             }
                         }
                     }
@@ -1095,6 +1454,50 @@ impl Render for AppShell {
                     .items_center()
                     .justify_center()
                     .child(self.settings_view.clone())
+            );
+        } else if self.mode == AppMode::Reflex {
+            // Mode description
+            main = main.child(
+                div()
+                    .px_4()
+                    .pt_3()
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(Theme::overlay0())
+                            .px_1()
+                            .child(self.mode_description())
+                    )
+            );
+
+            // Reflex view (centered)
+            main = main.child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .justify_center()
+                    .px_8()
+                    .child(self.reflex_view.clone())
+            );
+
+            // Keyboard
+            main = main.child(
+                div()
+                    .pb_4()
+                    .child(self.keyboard_view.clone())
+            );
+
+            // Version number (bottom-left)
+            main = main.child(
+                div()
+                    .absolute()
+                    .bottom(px(8.0))
+                    .left(px(12.0))
+                    .text_xs()
+                    .text_color(Theme::overlay0())
+                    .child(concat!("v", env!("CARGO_PKG_VERSION"))),
             );
         } else {
             // Metrics + mode description + level selector
@@ -1129,11 +1532,7 @@ impl Render for AppShell {
                 .px_8()
                 .gap_4();
 
-            if let Some(ref summary) = self.level_summary {
-                content = content.child(summary.clone());
-            } else {
-                content = content.child(self.typing_area.clone());
-            }
+            content = content.child(self.typing_area.clone());
 
             main = main.child(content);
 
@@ -1155,10 +1554,17 @@ impl Render for AppShell {
                     .child(concat!("v", env!("CARGO_PKG_VERSION"))),
             );
 
-            // Session results floating modal
-            if let Some(ref results) = self.session_results {
+            // Floating modals (level summary or session results)
+            let modal_content: Option<AnyElement> = if let Some(ref summary) = self.level_summary {
+                Some(summary.clone().into_any_element())
+            } else if let Some(ref results) = self.session_results {
+                Some(results.clone().into_any_element())
+            } else {
+                None
+            };
+
+            if let Some(content) = modal_content {
                 main = main.child(
-                    // Backdrop
                     div()
                         .absolute()
                         .top_0()
@@ -1168,7 +1574,6 @@ impl Render for AppShell {
                         .opacity(0.6),
                 );
                 main = main.child(
-                    // Centered modal
                     div()
                         .absolute()
                         .top_0()
@@ -1177,7 +1582,7 @@ impl Render for AppShell {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .child(results.clone()),
+                        .child(content),
                 );
             }
         }

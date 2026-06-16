@@ -9,15 +9,17 @@ pub struct SettingsView {
     pub lesson_focus: GoalFocus,
     pub drill_focus: GoalFocus,
     pub free_typing_focus: GoalFocus,
+    pub flow_mode: bool,
     pub changed: bool,
 }
 
 impl SettingsView {
-    pub fn new(lesson: GoalFocus, drill: GoalFocus, free_typing: GoalFocus) -> Self {
+    pub fn new(lesson: GoalFocus, drill: GoalFocus, free_typing: GoalFocus, flow_mode: bool) -> Self {
         Self {
             lesson_focus: lesson,
             drill_focus: drill,
             free_typing_focus: free_typing,
+            flow_mode,
             changed: false,
         }
     }
@@ -136,6 +138,72 @@ impl Render for SettingsView {
                 |this, cx| { this.free_typing_focus = GoalFocus::Accuracy; this.changed = true; cx.notify(); },
                 |this, cx| { this.free_typing_focus = GoalFocus::Speed; this.changed = true; cx.notify(); },
             ))
+            // Flow mode section
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(Theme::overlay0())
+                    .pt_3()
+                    .pb_1()
+                    .child("Errors advance cursor instead of blocking. Wrong keys show red, corrections show orange."),
+            )
+            .child({
+                let flow_on = self.flow_mode;
+
+                let on_opt = square_radio_option(
+                    SharedString::from("flow-mode-on"),
+                    "ON",
+                    flow_on,
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _event, _window, cx| {
+                        this.flow_mode = true;
+                        this.changed = true;
+                        cx.notify();
+                    }),
+                );
+
+                let off_opt = square_radio_option(
+                    SharedString::from("flow-mode-off"),
+                    "OFF",
+                    !flow_on,
+                )
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _event, _window, cx| {
+                        this.flow_mode = false;
+                        this.changed = true;
+                        cx.notify();
+                    }),
+                );
+
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .py_3()
+                    .px_4()
+                    .bg(Theme::surface0())
+                    .rounded(px(4.0))
+                    .border_1()
+                    .border_color(Theme::surface1())
+                    .child(
+                        div()
+                            .text_base()
+                            .text_color(Theme::text())
+                            .min_w(px(120.0))
+                            .child("FLOW MODE"),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_4()
+                            .child(on_opt)
+                            .child(off_opt),
+                    )
+            })
             .child(
                 div()
                     .pt_3()

@@ -9,6 +9,17 @@ const VISIBLE_AHEAD: usize = 50;
 /// Font family for the typing area (monospace for stable cursor)
 const TYPING_FONT: &str = "Anonymous Pro";
 
+/// Per-position state for flow mode rendering.
+#[derive(Debug, Clone, Copy)]
+enum FlowPositionState {
+    /// Typed correctly on first attempt
+    Correct,
+    /// Typed wrong, cursor advanced (shows correct char in red)
+    Incorrect,
+    /// Was wrong, backspaced and corrected (shows correct char in orange)
+    Corrected,
+}
+
 /// Displays the target text scrolling horizontally through a fixed cursor position.
 /// Typed characters scroll off to the left, upcoming characters approach from the right.
 pub struct TypingArea {
@@ -16,8 +27,12 @@ pub struct TypingArea {
     target: Vec<char>,
     /// Current cursor position
     cursor: usize,
-    /// Characters typed so far (including errors)
+    /// Characters typed so far (including errors) — used in normal mode
     typed_results: Vec<TypingResult>,
+    /// Whether flow mode is active
+    flow_mode: bool,
+    /// Per-position state for flow mode rendering (indexed by target position)
+    position_state: Vec<Option<FlowPositionState>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -28,16 +43,28 @@ enum TypingResult {
 
 impl TypingArea {
     pub fn new(target: &str) -> Self {
+        let chars: Vec<char> = target.chars().collect();
+        let len = chars.len();
         Self {
-            target: target.chars().collect(),
+            target: chars,
             cursor: 0,
             typed_results: Vec::new(),
+            flow_mode: false,
+            position_state: vec![None; len],
         }
+    }
+
+    /// Enable or disable flow mode.
+    pub fn set_flow_mode(&mut self, enabled: bool) {
+        self.flow_mode = enabled;
     }
 
     /// Record a correct keystroke at the current position.
     pub fn mark_correct(&mut self) {
         if self.cursor < self.target.len() {
+            if self.flow_mode {
+                self.position_state[self.cursor] = Some(FlowPositionState::Correct);
+            }
             self.typed_results.push(TypingResult::Correct);
             self.cursor += 1;
         }
@@ -49,11 +76,36 @@ impl TypingArea {
         self.typed_results.push(TypingResult::Incorrect(typed));
     }
 
+    /// Flow mode: record an error that advances the cursor.
+    pub fn mark_flow_incorrect(&mut self) {
+        if self.cursor < self.target.len() {
+            self.position_state[self.cursor] = Some(FlowPositionState::Incorrect);
+            self.cursor += 1;
+        }
+    }
+
+    /// Flow mode: record a corrected position (was wrong, now correct).
+    pub fn mark_corrected(&mut self) {
+        if self.cursor < self.target.len() {
+            self.position_state[self.cursor] = Some(FlowPositionState::Corrected);
+            self.cursor += 1;
+        }
+    }
+
+    /// Flow mode: move cursor back one position.
+    pub fn backspace(&mut self) {
+        if self.cursor > 0 {
+            self.cursor -= 1;
+            self.position_state[self.cursor] = None;
+        }
+    }
+
     /// Reset with new target text.
     pub fn reset(&mut self, target: &str) {
         self.target = target.chars().collect();
         self.cursor = 0;
         self.typed_results.clear();
+        self.position_state = vec![None; self.target.len()];
     }
 
     /// Get current cursor position.
@@ -91,7 +143,19 @@ impl Render for TypingArea {
                 } else {
                     0.2
                 };
-                let mut color = Theme::green();
+
+                // Determine color and display char based on flow mode state
+                let base_color = if self.flow_mode {
+                    match self.position_state.get(i).copied().flatten() {
+                        Some(FlowPositionState::Incorrect) => Theme::red(),
+                        Some(FlowPositionState::Corrected) => Theme::amber(),
+                        _ => Theme::green(),
+                    }
+                } else {
+                    Theme::green()
+                };
+
+                let mut color = base_color;
                 color.a = opacity as f32;
 
                 text_container = text_container.child(

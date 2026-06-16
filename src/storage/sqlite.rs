@@ -115,7 +115,8 @@ impl SqliteStore {
                 user_id TEXT PRIMARY KEY,
                 lesson_focus TEXT NOT NULL DEFAULT 'accuracy',
                 drill_focus TEXT NOT NULL DEFAULT 'accuracy',
-                free_typing_focus TEXT NOT NULL DEFAULT 'speed'
+                free_typing_focus TEXT NOT NULL DEFAULT 'speed',
+                flow_mode INTEGER NOT NULL DEFAULT 0
             );
             "#,
         )
@@ -129,6 +130,10 @@ impl SqliteStore {
     async fn run_migrations(&self) -> Result<()> {
         // Add level column to sessions if not present (migration for pre-existing databases)
         let _ = sqlx::query("ALTER TABLE sessions ADD COLUMN level INTEGER")
+            .execute(&self.pool)
+            .await;
+        // Add flow_mode column to user_settings if not present
+        let _ = sqlx::query("ALTER TABLE user_settings ADD COLUMN flow_mode INTEGER NOT NULL DEFAULT 0")
             .execute(&self.pool)
             .await;
         Ok(())
@@ -436,12 +441,14 @@ impl Storage for SqliteStore {
                 let lesson: String = row.get("lesson_focus");
                 let drill: String = row.get("drill_focus");
                 let free: String = row.get("free_typing_focus");
+                let flow_mode: i32 = row.try_get("flow_mode").unwrap_or(0);
 
                 Ok(UserSettings {
                     user_id: row.get("user_id"),
                     lesson_focus: parse_focus(&lesson),
                     drill_focus: parse_focus(&drill),
                     free_typing_focus: parse_focus(&free),
+                    flow_mode: flow_mode != 0,
                 })
             }
             None => Ok(UserSettings {
@@ -449,6 +456,7 @@ impl Storage for SqliteStore {
                 lesson_focus: GoalFocus::Accuracy,
                 drill_focus: GoalFocus::Accuracy,
                 free_typing_focus: GoalFocus::Speed,
+                flow_mode: false,
             }),
         }
     }
@@ -504,18 +512,20 @@ impl Storage for SqliteStore {
     async fn save_user_settings(&self, settings: &UserSettings) -> Result<()> {
         sqlx::query(
             r#"
-            INSERT INTO user_settings (user_id, lesson_focus, drill_focus, free_typing_focus)
-            VALUES (?, ?, ?, ?)
+            INSERT INTO user_settings (user_id, lesson_focus, drill_focus, free_typing_focus, flow_mode)
+            VALUES (?, ?, ?, ?, ?)
             ON CONFLICT(user_id) DO UPDATE SET
                 lesson_focus = excluded.lesson_focus,
                 drill_focus = excluded.drill_focus,
-                free_typing_focus = excluded.free_typing_focus
+                free_typing_focus = excluded.free_typing_focus,
+                flow_mode = excluded.flow_mode
             "#,
         )
         .bind(&settings.user_id)
         .bind(focus_str(settings.lesson_focus))
         .bind(focus_str(settings.drill_focus))
         .bind(focus_str(settings.free_typing_focus))
+        .bind(settings.flow_mode as i32)
         .execute(&self.pool)
         .await?;
 
@@ -711,6 +721,7 @@ mod tests {
         let settings = store.get_user_settings(LOCAL_USER_ID).await.unwrap();
         assert_eq!(settings.lesson_focus, GoalFocus::Accuracy);
         assert_eq!(settings.free_typing_focus, GoalFocus::Speed);
+        assert!(!settings.flow_mode);
 
         // Save custom settings
         let custom = UserSettings {
@@ -718,12 +729,14 @@ mod tests {
             lesson_focus: GoalFocus::Speed,
             drill_focus: GoalFocus::Accuracy,
             free_typing_focus: GoalFocus::Accuracy,
+            flow_mode: true,
         };
         store.save_user_settings(&custom).await.unwrap();
 
         let retrieved = store.get_user_settings(LOCAL_USER_ID).await.unwrap();
         assert_eq!(retrieved.lesson_focus, GoalFocus::Speed);
         assert_eq!(retrieved.free_typing_focus, GoalFocus::Accuracy);
+        assert!(retrieved.flow_mode);
     }
 
     #[tokio::test]
